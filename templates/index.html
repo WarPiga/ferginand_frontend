@@ -22,11 +22,14 @@
     <div class="top-search" id="trackSearchBox">
       <div class="search-input-wrap">
         <span class="search-icon" aria-hidden="true">⌕</span>
+        <button id="trackSearchLongTag" class="search-tag" type="button" title="Remove long filter" aria-label="Remove long filter" hidden>
+          long:<span aria-hidden="true">×</span>
+        </button>
         <input
           id="trackSearchInput"
           class="track-search-input"
           type="search"
-          placeholder="Search saved tracks or artists…"
+          placeholder="Search saved tracks or use long: …"
           autocomplete="off"
           spellcheck="false"
           disabled
@@ -59,6 +62,7 @@
       <div class="queue-add">
         <input id="q" class="player-input" type="text" placeholder="Paste YouTube / SoundCloud URL…" />
         <button id="btnAdd" class="primary">Add</button>
+        <button id="btnRandom" title="Queue a random song from everything played before">Random</button>
       </div>
       <div id="queue" class="list"></div>
     </section>

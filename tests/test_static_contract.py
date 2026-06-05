@@ -22,6 +22,7 @@ def test_frontend_sends_required_phase6_commands():
     source = APP_JS.read_text(encoding="utf-8")
     for command in [
         "cmd.enqueue",
+        "cmd.enqueue_random",
         "cmd.pause",
         "cmd.resume",
         "cmd.skip",
@@ -63,6 +64,7 @@ def test_index_has_phase6_panels():
         "relayBadge",
         "trackSearchBox",
         "trackSearchInput",
+        "trackSearchLongTag",
         "trackSearchPanel",
         "trackSearchResults",
         "trackSearchStatus",
@@ -85,7 +87,20 @@ def test_track_search_ui_contract():
     assert "requestId = options.requestId" in source
     assert 'draggable="true" data-url' in source
     assert "ondblclick" in source
-    assert "Search saved tracks or artists" in html
+    assert "Search saved tracks or use long:" in html
+    assert 'tags: state.search.tags.slice()' in source
+    assert 'raw.match(/^\\s*long:\\s+/i)' in source
+    assert "LONG_TRACK_SECONDS = 10 * 60" in source
+    assert 'tagPart("long")' in source
+
+
+def test_random_song_ui_contract():
+    source = APP_JS.read_text(encoding="utf-8")
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    assert 'id="btnRandom"' in html
+    assert "enqueueRandomSong" in source
+    assert '"cmd.enqueue_random"' in source
 
 
 def test_playhead_seek_ui_contract():
@@ -187,6 +202,9 @@ def test_queue_reorder_ui_contract():
     assert "{ oldIndex: from, newIndex: to }" in source
     assert "state.reorder.rollbackQueue" in source
     assert "Queue reorder denied by relay permissions." in source
+    assert 'els.queuePanel.addEventListener("dragstart"' in source
+    assert 'queueRow.getAttribute("data-reorderable") !== "true"' in source
+    assert "event.preventDefault()" in source
 
 
 def test_favourites_ui_contract():

@@ -9,6 +9,7 @@
   const SEARCH_DEBOUNCE_MS = 240;
   const SEARCH_RATE_WINDOW_MS = 2000;
   const SEARCH_RATE_MAX = 7;
+  const LONG_TRACK_SECONDS = 10 * 60;
   const RESYNC_RETRY_DELAYS_MS = [1000, 3000, 7000];
   const FRONTEND_UPDATE_CHECK_MS = 5 * 60 * 1000;
   const SEEK_RESET_MS = 2500;
@@ -28,6 +29,7 @@
     btnDisconnect: $("btnDisconnect"),
     q: $("q"),
     btnAdd: $("btnAdd"),
+    btnRandom: $("btnRandom"),
     btnPlayPause: $("btnPlayPause"),
     btnSkip: $("btnSkip"),
     btnStop: $("btnStop"),
@@ -36,6 +38,7 @@
     btnShutdownFrontend: $("btnShutdownFrontend"),
     trackSearchBox: $("trackSearchBox"),
     trackSearchInput: $("trackSearchInput"),
+    trackSearchLongTag: $("trackSearchLongTag"),
     trackSearchClear: $("trackSearchClear"),
     trackSearchPanel: $("trackSearchPanel"),
     trackSearchResults: $("trackSearchResults"),
@@ -115,7 +118,9 @@
       debounceTimer: null,
       sentAt: [],
       error: "",
+      tags: [],
     },
+    randomPending: false,
     frontend: {
       checkingUpdate: false,
       updateAvailable: false,
@@ -242,6 +247,14 @@
     return label ? { sourceLabel: label } : "";
   }
 
+  function tagPart(label) {
+    return label ? { tagLabel: label } : "";
+  }
+
+  function tagBadgeHtml(label) {
+    return `<span class="track-tag">${escapeHtml(label)}</span>`;
+  }
+
   function sourceBadgeHtml(label) {
     const info = SOURCE_FAVICONS[label];
     if (!info) return escapeHtml(label);
@@ -254,7 +267,11 @@
   function metaHtml(parts) {
     return parts
       .filter(Boolean)
-      .map((part) => part?.sourceLabel ? sourceBadgeHtml(part.sourceLabel) : escapeHtml(part))
+      .map((part) => {
+        if (part?.sourceLabel) return sourceBadgeHtml(part.sourceLabel);
+        if (part?.tagLabel) return tagBadgeHtml(part.tagLabel);
+        return escapeHtml(part);
+      })
       .join('<span class="meta-sep"> • </span>');
   }
 
@@ -445,12 +462,14 @@
     [
       els.q,
       els.btnAdd,
+      els.btnRandom,
       els.btnPlayPause,
       els.btnSkip,
       els.trackSearchInput,
     ].forEach((el) => {
       if (el) el.disabled = !canUse;
     });
+    if (els.btnRandom) els.btnRandom.disabled = !canUse || state.randomPending;
     if (els.btnStop) els.btnStop.disabled = !canUse || !isAdmin;
   }
 
@@ -722,6 +741,7 @@
 
     if (track.uploader) bits.push(String(track.uploader));
     if (getDuration(track)) bits.push(fmtDur(getDuration(track)));
+    if (getDuration(track) >= LONG_TRACK_SECONDS) bits.push(tagPart("long"));
 
     // History intentionally does not show:
     // - who added it
@@ -749,6 +769,7 @@
     if (source) bits.push(sourcePart(source));
     if (uploader) bits.push(String(uploader));
     if (getDuration(track)) bits.push(fmtDur(getDuration(track)));
+    if (getDuration(track) >= LONG_TRACK_SECONDS) bits.push(tagPart("long"));
     if (getPlayCount(track)) bits.push(`${getPlayCount(track)} play(s)`);
 
     return metaHtml(bits);
@@ -870,13 +891,50 @@
     return String(els.trackSearchInput?.value || "").trim();
   }
 
+  function hasSearchTag(tag) {
+    return state.search.tags.includes(tag);
+  }
+
+  function hasSearchCriteria() {
+    return getSearchQuery().length >= SEARCH_MIN_QUERY || state.search.tags.length > 0;
+  }
+
+  function removeSearchTag(tag) {
+    state.search.tags = state.search.tags.filter((item) => item !== tag);
+    state.search.error = "";
+    renderSearchPanel();
+    scheduleTrackSearch();
+  }
+
+  function consumeSearchTags() {
+    if (!els.trackSearchInput) return;
+    const raw = String(els.trackSearchInput.value || "");
+    const longMatch = raw.match(/^\s*long:\s+/i);
+    if (!longMatch) return;
+
+    if (!hasSearchTag("long")) state.search.tags.push("long");
+    els.trackSearchInput.value = raw.slice(longMatch[0].length);
+  }
+
+  function renderSearchTags() {
+    const longActive = hasSearchTag("long");
+    if (els.trackSearchLongTag) els.trackSearchLongTag.hidden = !longActive;
+    if (els.trackSearchInput) {
+      els.trackSearchInput.closest(".search-input-wrap")?.classList.toggle("has-tag", longActive);
+      els.trackSearchInput.placeholder = longActive
+        ? "Search within long tracks…"
+        : "Search saved tracks or use long: …";
+    }
+  }
+
   function renderSearchPanel() {
     if (!els.trackSearchInput || !els.trackSearchPanel || !els.trackSearchResults) return;
 
     const query = getSearchQuery();
     const usable = state.connected && !!state.relay.hostConnected;
+    renderSearchTags();
     els.trackSearchInput.disabled = !usable;
-    if (els.trackSearchClear) els.trackSearchClear.hidden = !query;
+    if (els.trackSearchClear) els.trackSearchClear.hidden = !query && state.search.tags.length === 0;
 
     if (!state.search.visible) {
       els.trackSearchPanel.hidden = true;
@@ -891,9 +949,9 @@
       return;
     }
 
-    if (query.length < SEARCH_MIN_QUERY) {
+    if (!hasSearchCriteria()) {
       if (els.trackSearchStatus) els.trackSearchStatus.textContent = `Type at least ${SEARCH_MIN_QUERY} characters`;
-      els.trackSearchResults.innerHTML = '<div class="search-empty">Start typing a title or artist. Results can be dragged into Queue.</div>';
+      els.trackSearchResults.innerHTML = '<div class="search-empty">Start typing a title or artist, or use <strong>long: </strong> for tracks at least 10 minutes long.</div>';
       return;
     }
 
@@ -945,7 +1003,7 @@
 
   async function runTrackSearch() {
     const query = getSearchQuery();
-    if (query.length < SEARCH_MIN_QUERY) {
+    if (!hasSearchCriteria()) {
       resetSearchResults("");
       return;
     }
@@ -973,6 +1031,7 @@
         "cmd.search_tracks",
         {
           query,
+          tags: state.search.tags.slice(),
           limit: SEARCH_LIMIT,
           clientId: state.profile.clientName || state.profile.requestedBy || "web-client",
         },
@@ -994,6 +1053,7 @@
   function scheduleTrackSearch() {
     if (!els.trackSearchInput) return;
 
+    consumeSearchTags();
     const query = getSearchQuery();
     state.search.visible = true;
     state.search.query = query;
@@ -1001,7 +1061,7 @@
 
     if (state.search.debounceTimer) clearTimeout(state.search.debounceTimer);
 
-    if (query.length < SEARCH_MIN_QUERY) {
+    if (!hasSearchCriteria()) {
       resetSearchResults("");
       return;
     }
@@ -1544,6 +1604,29 @@
     if (els.q && els.q.value.trim() === cleaned) els.q.value = "";
   }
 
+  async function enqueueRandomSong() {
+    if (state.randomPending) return;
+    state.randomPending = true;
+    setControlsEnabled();
+    try {
+      const ack = await sendCommand(
+        "cmd.enqueue_random",
+        {
+          requestedBy: state.profile.requestedBy || "web-user",
+          clientId: state.profile.clientName || state.profile.requestedBy || "web-client",
+        },
+        { toastAck: false }
+      );
+      const title = ack?.payload?.title || "Random song";
+      toast(`${title} added to the queue.`);
+    } catch (err) {
+      toast(err.message || "Could not queue a random song.", false);
+    } finally {
+      state.randomPending = false;
+      setControlsEnabled();
+    }
+  }
+
   function getSeekInputPosition() {
     return clampPlayheadPosition(Number(els.playheadSeek?.value || 0), playhead.duration);
   }
@@ -1766,6 +1849,13 @@
 
   function wireDropTarget() {
     if (!els.queuePanel) return;
+    els.queuePanel.addEventListener("dragstart", (event) => {
+      const queueRow = event.target.closest?.(".queue-row");
+      if (queueRow && queueRow.getAttribute("data-reorderable") !== "true") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    });
     els.queuePanel.addEventListener("dragover", (event) => {
       if (isQueueReorderDrag(event)) return;
       event.preventDefault();
@@ -2017,6 +2107,7 @@
   function wireStaticActions() {
     if (els.btnDisconnect) els.btnDisconnect.onclick = () => disconnect(true);
     els.btnAdd.onclick = () => enqueueUrl(els.q.value);
+    if (els.btnRandom) els.btnRandom.onclick = enqueueRandomSong;
     els.q.addEventListener("keydown", (event) => {
       if (event.key === "Enter") enqueueUrl(els.q.value);
     });
@@ -2026,7 +2117,7 @@
       els.trackSearchInput.addEventListener("focus", () => {
         state.search.visible = true;
         renderSearchPanel();
-        if (getSearchQuery().length >= SEARCH_MIN_QUERY && !state.search.items.length) {
+        if (hasSearchCriteria() && !state.search.items.length) {
           scheduleTrackSearch();
         }
       });
@@ -2035,8 +2126,18 @@
           state.search.visible = false;
           renderSearchPanel();
           els.trackSearchInput.blur();
+        } else if (event.key === "Backspace" && !els.trackSearchInput.value && state.search.tags.length) {
+          event.preventDefault();
+          removeSearchTag(state.search.tags[state.search.tags.length - 1]);
         }
       });
+    }
+
+    if (els.trackSearchLongTag) {
+      els.trackSearchLongTag.onclick = () => {
+        removeSearchTag("long");
+        els.trackSearchInput?.focus();
+      };
     }
 
     if (els.trackSearchClear) {
@@ -2046,6 +2147,7 @@
           els.trackSearchInput.value = "";
           els.trackSearchInput.focus();
         }
+        state.search.tags = [];
         state.search.visible = true;
         resetSearchResults("");
       };
