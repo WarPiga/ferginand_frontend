@@ -99,8 +99,11 @@ def test_random_song_ui_contract():
     html = INDEX_HTML.read_text(encoding="utf-8")
 
     assert 'id="btnRandom"' in html
+    assert 'id="btnRandomHour"' in html
     assert "enqueueRandomSong" in source
+    assert "enqueueRandomHour" in source
     assert '"cmd.enqueue_random"' in source
+    assert '"cmd.enqueue_random_hour"' in source
 
 
 def test_playhead_seek_ui_contract():

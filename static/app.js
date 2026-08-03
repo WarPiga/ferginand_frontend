@@ -30,6 +30,7 @@
     q: $("q"),
     btnAdd: $("btnAdd"),
     btnRandom: $("btnRandom"),
+    btnRandomHour: $("btnRandomHour"),
     btnPlayPause: $("btnPlayPause"),
     btnSkip: $("btnSkip"),
     btnStop: $("btnStop"),
@@ -463,6 +464,7 @@
       els.q,
       els.btnAdd,
       els.btnRandom,
+      els.btnRandomHour,
       els.btnPlayPause,
       els.btnSkip,
       els.trackSearchInput,
@@ -470,6 +472,7 @@
       if (el) el.disabled = !canUse;
     });
     if (els.btnRandom) els.btnRandom.disabled = !canUse || state.randomPending;
+    if (els.btnRandomHour) els.btnRandomHour.disabled = !canUse || state.randomPending;
     if (els.btnStop) els.btnStop.disabled = !canUse || !isAdmin;
   }
 
@@ -1627,6 +1630,30 @@
     }
   }
 
+  async function enqueueRandomHour() {
+    if (state.randomPending) return;
+    state.randomPending = true;
+    setControlsEnabled();
+    try {
+      const ack = await sendCommand(
+        "cmd.enqueue_random_hour",
+        {
+          requestedBy: state.profile.requestedBy || "web-user",
+          clientId: state.profile.clientName || state.profile.requestedBy || "web-client",
+        },
+        { toastAck: false }
+      );
+      const count = Number(ack?.payload?.queuedCount || 0);
+      const minutes = Math.round(Number(ack?.payload?.addedDuration || 0) / 60);
+      toast(`${count} random songs (${minutes} min) added to the queue.`);
+    } catch (err) {
+      toast(err.message || "Could not queue one hour of random songs.", false);
+    } finally {
+      state.randomPending = false;
+      setControlsEnabled();
+    }
+  }
+
   function getSeekInputPosition() {
     return clampPlayheadPosition(Number(els.playheadSeek?.value || 0), playhead.duration);
   }
@@ -2108,6 +2135,7 @@
     if (els.btnDisconnect) els.btnDisconnect.onclick = () => disconnect(true);
     els.btnAdd.onclick = () => enqueueUrl(els.q.value);
     if (els.btnRandom) els.btnRandom.onclick = enqueueRandomSong;
+    if (els.btnRandomHour) els.btnRandomHour.onclick = enqueueRandomHour;
     els.q.addEventListener("keydown", (event) => {
       if (event.key === "Enter") enqueueUrl(els.q.value);
     });
