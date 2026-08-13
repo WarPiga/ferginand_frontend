@@ -123,6 +123,23 @@ def test_playhead_seek_ui_contract():
     assert 'addEventListener("pointerup"' in source
 
 
+def test_playhead_typed_seek_is_discoverable_and_validated():
+    source = APP_JS.read_text(encoding="utf-8")
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    assert 'id="playheadText"' in html
+    assert 'title="Click to type a seek time"' in html
+    assert 'id="playheadTimeForm"' in html
+    assert 'id="playheadTimeInput"' in html
+    assert 'placeholder="1:30 or 90s"' in html
+    assert "function parseSeekTime(value)" in source
+    assert "function wireTypedSeek()" in source
+    assert "Use seconds, M:SS, H:MM:SS" in source
+    assert "const target = clampPlayheadPosition(parsed);" in source
+    assert 'event.key !== "Escape"' in source
+    assert 'els.playheadTimeForm.addEventListener("submit", submitTypedSeek)' in source
+
+
 def test_playhead_uses_host_position_anchor_not_started_at():
     source = APP_JS.read_text(encoding="utf-8")
 

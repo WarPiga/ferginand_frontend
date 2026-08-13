@@ -96,7 +96,39 @@
             disabled
           />
         </div>
-        <div id="playheadText" class="meta playhead-text"></div>
+        <div class="playhead-time-row">
+          <button
+            id="playheadText"
+            class="meta playhead-text"
+            type="button"
+            title="Click to type a seek time"
+            aria-label="Current playback time; click to seek by typing a time"
+            aria-controls="playheadTimeForm"
+            aria-expanded="false"
+            disabled
+          ></button>
+          <form id="playheadTimeForm" class="playhead-time-form" hidden novalidate>
+            <input
+              id="playheadTimeInput"
+              class="playhead-time-input"
+              type="text"
+              inputmode="text"
+              autocomplete="off"
+              spellcheck="false"
+              maxlength="24"
+              placeholder="1:30 or 90s"
+              aria-label="Seek time"
+            />
+            <button class="small primary" type="submit" title="Seek to typed time">Go</button>
+            <button
+              id="playheadTimeCancel"
+              class="small playhead-time-cancel"
+              type="button"
+              title="Cancel typed seek"
+              aria-label="Cancel typed seek"
+            >×</button>
+          </form>
+        </div>
         <div class="player-title" id="nowTitle">Nothing playing</div>
         <div class="player-sub meta" id="nowSub"></div>
         <div class="player-controls">

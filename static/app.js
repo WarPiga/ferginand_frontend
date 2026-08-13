@@ -60,6 +60,9 @@
     playheadFill: $("playheadFill"),
     playheadSeek: $("playheadSeek"),
     playheadText: $("playheadText"),
+    playheadTimeForm: $("playheadTimeForm"),
+    playheadTimeInput: $("playheadTimeInput"),
+    playheadTimeCancel: $("playheadTimeCancel"),
     toast: $("toast"),
   };
 
@@ -559,7 +562,12 @@
     const el = clampPlayheadPosition(displayElapsed, dur);
     const canSeek = canSeekPlayback(dur);
     if (els.playheadFill) els.playheadFill.style.width = dur > 0 ? `${(el / dur) * 100}%` : "0%";
-    if (els.playheadText) els.playheadText.textContent = dur > 0 ? `${fmtDur(el)} / ${fmtDur(dur)}` : "";
+    if (els.playheadText) {
+      els.playheadText.textContent = dur > 0 ? `${fmtDur(el)} / ${fmtDur(dur)}` : "";
+      els.playheadText.disabled = !canSeek;
+      els.playheadText.title = canSeek ? "Click to type a seek time" : "Load a track to seek";
+    }
+    if (!canSeek && els.playheadTimeForm && !els.playheadTimeForm.hidden) closeTypedSeek();
     updateQueueRemainingUI(el);
     if (els.playhead) {
       els.playhead.classList.toggle("seek-disabled", !canSeek);
@@ -1711,6 +1719,96 @@
     return clampPlayheadPosition(Number(els.playheadSeek?.value || 0), playhead.duration);
   }
 
+  function parseSeekTime(value) {
+    const raw = String(value || "").trim().toLowerCase();
+    if (!raw) return null;
+
+    if (/^\d+(?:\.\d+)?$/.test(raw)) {
+      const seconds = Number(raw);
+      return Number.isFinite(seconds) ? seconds : null;
+    }
+
+    const colonParts = raw.split(":");
+    if (colonParts.length === 2 || colonParts.length === 3) {
+      const validParts = colonParts.every((part, index) => (
+        (index === colonParts.length - 1 ? /^\d+(?:\.\d+)?$/ : /^\d+$/).test(part)
+      ));
+      if (!validParts) return null;
+
+      const numbers = colonParts.map(Number);
+      const secondsPart = numbers[numbers.length - 1];
+      const minutesPart = numbers[numbers.length - 2];
+      if (secondsPart >= 60 || (numbers.length === 3 && minutesPart >= 60)) return null;
+      return numbers.length === 3
+        ? numbers[0] * 3600 + minutesPart * 60 + secondsPart
+        : minutesPart * 60 + secondsPart;
+    }
+
+    const units = raw.match(/^(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+(?:\.\d+)?)\s*s\s*)?$/);
+    if (!units || !units.slice(1).some((part) => part !== undefined)) return null;
+    const seconds = Number(units[1] || 0) * 3600 + Number(units[2] || 0) * 60 + Number(units[3] || 0);
+    return Number.isFinite(seconds) ? seconds : null;
+  }
+
+  function setTypedSeekValidity(message = "") {
+    if (!els.playheadTimeInput) return;
+    els.playheadTimeInput.setCustomValidity(message);
+    els.playheadTimeInput.setAttribute("aria-invalid", message ? "true" : "false");
+  }
+
+  function openTypedSeek() {
+    if (!canSeekPlayback() || !els.playheadTimeForm || !els.playheadTimeInput) return;
+    setTypedSeekValidity();
+    els.playheadTimeInput.value = fmtDur(playhead.elapsed);
+    els.playheadTimeForm.hidden = false;
+    els.playheadText.hidden = true;
+    els.playheadText.setAttribute("aria-expanded", "true");
+    requestAnimationFrame(() => {
+      els.playheadTimeInput.focus();
+      els.playheadTimeInput.select();
+    });
+  }
+
+  function closeTypedSeek() {
+    setTypedSeekValidity();
+    if (els.playheadTimeForm) els.playheadTimeForm.hidden = true;
+    if (els.playheadText) {
+      els.playheadText.hidden = false;
+      els.playheadText.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function submitTypedSeek(event) {
+    event.preventDefault();
+    const entered = String(els.playheadTimeInput?.value || "");
+    const parsed = parseSeekTime(entered);
+    if (parsed === null) {
+      setTypedSeekValidity("Use seconds, M:SS, H:MM:SS, or a value such as 2m 15s.");
+      els.playheadTimeInput.reportValidity();
+      return;
+    }
+
+    const target = clampPlayheadPosition(parsed);
+    const wasClamped = target !== parsed;
+    closeTypedSeek();
+    if (wasClamped) toast(`Time is past the end; seeking to ${fmtDur(target)}.`);
+    seekToPosition(target);
+  }
+
+  function wireTypedSeek() {
+    if (!els.playheadText || !els.playheadTimeForm || !els.playheadTimeInput) return;
+    els.playheadText.addEventListener("click", openTypedSeek);
+    els.playheadTimeForm.addEventListener("submit", submitTypedSeek);
+    els.playheadTimeCancel?.addEventListener("click", closeTypedSeek);
+    els.playheadTimeInput.addEventListener("input", () => setTypedSeekValidity());
+    els.playheadTimeInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      closeTypedSeek();
+      els.playheadText.focus();
+    });
+  }
+
   async function seekToPosition(position) {
     if (!canSeekPlayback()) return;
 
@@ -1767,6 +1865,7 @@
   }
 
   function wirePlayheadSeek() {
+    wireTypedSeek();
     if (!els.playheadSeek) return;
 
     els.playheadSeek.addEventListener("pointerdown", (event) => {

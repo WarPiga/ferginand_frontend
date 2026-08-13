@@ -471,7 +471,73 @@ h1{margin:0;font-size:28px;letter-spacing:.01em}.meta{font-size:12px;color:var(-
   border-color:rgba(203,213,225,.55);
   background:#64748b;
 }
-.playhead-text{min-height:18px}
+.playhead-time-row{
+  width:75%;
+  min-height:30px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+}
+
+.playhead-text{
+  min-height:24px;
+  padding:2px 7px;
+  border:1px solid transparent;
+  border-radius:7px;
+  background:transparent;
+  color:var(--muted);
+  cursor:text;
+}
+
+.playhead-text::after{
+  content:"  ✎";
+  opacity:.22;
+  transition:opacity .15s ease;
+}
+
+.playhead-text:hover:not(:disabled),
+.playhead-text:focus-visible{
+  border-color:var(--border2);
+  background:rgba(255,255,255,.035);
+}
+
+.playhead-text:hover:not(:disabled)::after,
+.playhead-text:focus-visible::after{
+  opacity:.85;
+}
+
+.playhead-time-form{
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  width:min(100%, 290px);
+}
+
+.playhead-time-form[hidden]{display:none}
+
+.playhead-time-input{
+  min-width:0;
+  height:30px;
+  padding:4px 8px;
+  text-align:center;
+}
+
+.playhead-time-input[aria-invalid="true"]{
+  border-color:rgba(239,68,68,.8);
+  box-shadow:0 0 0 3px rgba(239,68,68,.14);
+}
+
+.playhead-time-form button.small{
+  min-width:36px;
+  height:30px;
+  padding:4px 8px;
+}
+
+.playhead-time-form .playhead-time-cancel{
+  min-width:30px;
+  padding-inline:6px;
+}
 .player-controls{display:flex;align-items:center;gap:10px}
 .icon-btn{min-width:42px;min-height:42px;display:inline-flex;align-items:center;justify-content:center}
 .drop-target{outline:2px dashed var(--primary);outline-offset:-6px}
@@ -518,7 +584,7 @@ h1{margin:0;font-size:28px;letter-spacing:.01em}.meta{font-size:12px;color:var(-
   .connection-grid{grid-template-columns:1fr}
   .dashboard{grid-template-columns:1fr}
   .panel.col{min-height:380px}
-  .player-thumb,.playhead,.playhead-text{width:100%}
+  .player-thumb,.playhead,.playhead-time-row{width:100%}
   .player-thumb{height:300px;min-height:300px}
 }
 .top-search{
