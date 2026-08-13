@@ -153,8 +153,14 @@
     pendingSeekTimer: null,
     anchorSignature: "",
     anchorUpdatedAt: 0,
-    lastTickMs: Date.now(),
+    lastTickMs: 0,
   };
+
+  function monotonicNowMs() {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+  }
 
   function escapeHtml(value) {
     return String(value ?? "")
@@ -622,11 +628,11 @@
     const playing = !!now && !paused;
     const hostPosition = getHostPosition(now);
     const positionUpdatedAt = getPositionUpdatedAt(now);
-    const currentUnix = Date.now() / 1000;
+    const nowMs = monotonicNowMs();
 
     playhead.duration = duration;
     playhead.playing = playing;
-    playhead.lastTickMs = Date.now();
+    playhead.lastTickMs = nowMs;
 
     if (!now) {
       playhead.key = "";
@@ -642,9 +648,11 @@
 
     const anchorSignature = getPlayheadAnchorSignature(now, key);
     const hasNewHostAnchor = anchorSignature !== playhead.anchorSignature;
-    const computedElapsed = playing && positionUpdatedAt > 0
-      ? hostPosition + Math.max(0, currentUnix - positionUpdatedAt)
-      : hostPosition;
+    // The host timestamp is useful for ordering anchors, but it is not safe for
+    // calculating elapsed time: the browser and playback host can have clocks
+    // that differ by many seconds. Anchor at receipt and advance locally using
+    // the monotonic clock instead.
+    const computedElapsed = hostPosition;
 
     if (key !== playhead.key) {
       playhead.key = key;
@@ -670,7 +678,7 @@
   }
 
   function tickPlayhead() {
-    const nowMs = Date.now();
+    const nowMs = monotonicNowMs();
     if (playhead.playing) {
       const dt = Math.max(0, (nowMs - playhead.lastTickMs) / 1000);
       playhead.elapsed += dt;
@@ -2290,7 +2298,7 @@
   function startForegroundTimers() {
     if (!isPageForeground()) return;
     if (!state.playheadTimer) {
-      playhead.lastTickMs = Date.now();
+      playhead.lastTickMs = monotonicNowMs();
       state.playheadTimer = setInterval(tickPlayhead, 250);
     }
     if (!state.frontendUpdateTimer) {
@@ -2317,7 +2325,7 @@
     }
 
     startForegroundTimers();
-    playhead.lastTickMs = Date.now();
+    playhead.lastTickMs = monotonicNowMs();
     renderAll(true);
     requestFreshPlaybackState({ force: true });
     checkFrontendUpdate(false, { force: true });

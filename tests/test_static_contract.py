@@ -137,6 +137,15 @@ def test_playhead_uses_host_position_anchor_not_started_at():
     assert "startedAt" not in source
 
 
+def test_playhead_does_not_mix_browser_and_host_wall_clocks():
+    source = APP_JS.read_text(encoding="utf-8")
+
+    assert "function monotonicNowMs()" in source
+    assert "const computedElapsed = hostPosition;" in source
+    assert "currentUnix - positionUpdatedAt" not in source
+    assert "const nowMs = monotonicNowMs();" in source
+
+
 def test_reconnect_requests_playhead_snapshot_immediately():
     source = APP_JS.read_text(encoding="utf-8")
 
