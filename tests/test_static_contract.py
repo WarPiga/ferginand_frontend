@@ -220,5 +220,8 @@ def test_favourites_ui_contract():
     assert 'id="tabHistory"' in html
     assert "favorite-toggle" in source
     assert "favouriteButtonHtml" in source
+    assert "getTrackIdentityKeys" in source
+    assert "getUrlIdentityKeys" in source
+    assert "data.identityKeys" in source
     assert 'fetch("/api/favourites"' in source
     assert "state.favourites.items" in source

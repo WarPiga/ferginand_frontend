@@ -332,7 +332,40 @@
     return String(t?.itemId || t?.trackId || t?.track_id || t?.id || t?.sourceId || t?.source_id || getTrackUrl(t) || getTrackTitle(t));
   }
 
-  function getFavouriteKey(t) {
+  function normaliseIdentityText(value) {
+    return String(value || "").trim().toLowerCase().replace(/\s+/g, " ");
+  }
+
+  function getUrlIdentityKeys(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return [];
+
+    try {
+      const url = new URL(raw);
+      url.hash = "";
+      url.hostname = url.hostname.toLowerCase().replace(/^www\./, "");
+      for (const key of Array.from(url.searchParams.keys())) {
+        if (["fbclid", "gclid", "si"].includes(key.toLowerCase()) || key.toLowerCase().startsWith("utm_")) {
+          url.searchParams.delete(key);
+        }
+      }
+      url.searchParams.sort();
+      url.pathname = url.pathname.replace(/\/$/, "") || "/";
+
+      const keys = [`url:${url.toString()}`];
+      const youtubeId = extractYouTubeId(raw);
+      if (youtubeId) keys.push(`youtube:${youtubeId}`);
+      if (url.hostname === "soundcloud.com" || url.hostname.endsWith(".soundcloud.com")) {
+        keys.push(`soundcloud:${url.pathname.toLowerCase()}`);
+      }
+      return keys;
+    } catch (_) {
+      return [`url:${raw}`];
+    }
+  }
+
+  function getTrackIdentityKeys(t) {
+    const keys = [];
     for (const field of [
       "itemId",
       "trackId",
@@ -340,24 +373,34 @@
       "id",
       "sourceId",
       "source_id",
+    ]) {
+      const value = String(t?.[field] || "").trim();
+      if (value) keys.push(`id:${value}`);
+    }
+
+    for (const field of [
       "url",
       "webpage_url",
       "webpageUrl",
       "original_url",
       "originalUrl",
     ]) {
-      const value = t?.[field];
-      if (value) return String(value).trim();
+      keys.push(...getUrlIdentityKeys(t?.[field]));
     }
 
-    const title = getTrackTitle(t).trim();
-    const uploader = String(t?.uploader || t?.artist || t?.channel || "").trim();
-    return `${title}|${uploader}`.replace(/^\|+|\|+$/g, "");
+    const title = normaliseIdentityText(t?.title || t?.name);
+    const artist = normaliseIdentityText(t?.uploader || t?.artist || t?.channel);
+    if (title && artist) keys.push(`meta:${title}|${artist}`);
+    else if (title && !keys.length) keys.push(`meta:${title}|`);
+    return Array.from(new Set(keys));
+  }
+
+  function getFavouriteKey(t) {
+    return getTrackIdentityKeys(t)[0] || "";
   }
 
   function isFavourited(track) {
-    const key = getFavouriteKey(track);
-    return !!key && state.favourites.keys.has(key);
+    return getTrackIdentityKeys(track).some((key) => state.favourites.keys.has(key));
   }
 
   function favouriteButtonHtml(track, mode, index = 0) {
@@ -365,7 +408,7 @@
     if (!key) return "";
 
     const active = isFavourited(track);
-    const saving = state.favourites.saving.has(key);
+    const saving = getTrackIdentityKeys(track).some((identity) => state.favourites.saving.has(identity));
     const label = active ? "Remove from favourites" : "Add to favourites";
     return `<button
       class="favorite-toggle${active ? " active" : ""}"
@@ -391,6 +434,8 @@
         if (shorts) return shorts[1];
         const embed = u.pathname.match(/\/embed\/([^/?#]+)/i);
         if (embed) return embed[1];
+        const live = u.pathname.match(/\/live\/([^/?#]+)/i);
+        if (live) return live[1];
       }
     } catch (_) {}
     return "";
@@ -1940,16 +1985,18 @@
     return data;
   }
 
-  function setFavourites(items, keys = null) {
+  function setFavourites(items, identityKeys = null) {
     const nextItems = Array.isArray(items) ? items.filter((item) => !!getFavouriteKey(item)) : [];
     state.favourites.items = nextItems;
-    state.favourites.keys = new Set(Array.isArray(keys) && keys.length ? keys.map(String) : nextItems.map(getFavouriteKey));
+    const itemKeys = nextItems.flatMap(getTrackIdentityKeys);
+    const serverKeys = Array.isArray(identityKeys) ? identityKeys.map(String) : [];
+    state.favourites.keys = new Set([...itemKeys, ...serverKeys]);
   }
 
   async function loadFavourites() {
     try {
       const data = await getLocalJson("/api/favourites");
-      setFavourites(data.items, data.keys);
+      setFavourites(data.items, data.identityKeys);
       renderAll(true);
     } catch (err) {
       toast(err.message || "Could not load favourites.", false);
@@ -1957,10 +2004,23 @@
   }
 
   async function updateFavourite(track, favourited) {
-    const key = getFavouriteKey(track);
-    if (!key || state.favourites.saving.has(key)) return;
+    const identityKeys = getTrackIdentityKeys(track);
+    if (!identityKeys.length) return;
 
-    state.favourites.saving.add(key);
+    const identitySet = new Set(identityKeys);
+    const relatedKeys = state.favourites.items
+      .filter((item) => getTrackIdentityKeys(item).some((key) => identitySet.has(key)))
+      .flatMap(getTrackIdentityKeys);
+    const affectedKeys = Array.from(new Set([...identityKeys, ...relatedKeys]));
+    if (affectedKeys.some((key) => state.favourites.saving.has(key))) return;
+
+    const previousKeys = new Set(state.favourites.keys);
+    affectedKeys.forEach((key) => state.favourites.saving.add(key));
+    affectedKeys.forEach((key) => {
+      if (favourited) state.favourites.keys.add(key);
+      else state.favourites.keys.delete(key);
+    });
+
     renderAll();
 
     try {
@@ -1973,11 +2033,15 @@
       if (!response.ok || data.ok === false) {
         throw new Error(data.error || `Request failed: ${response.status}`);
       }
-      setFavourites(data.items, data.keys);
+      setFavourites(data.items, data.identityKeys);
     } catch (err) {
+      affectedKeys.forEach((key) => {
+        if (previousKeys.has(key)) state.favourites.keys.add(key);
+        else state.favourites.keys.delete(key);
+      });
       toast(err.message || "Could not update favourites.", false);
     } finally {
-      state.favourites.saving.delete(key);
+      affectedKeys.forEach((key) => state.favourites.saving.delete(key));
       renderAll();
     }
   }

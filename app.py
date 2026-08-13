@@ -10,6 +10,7 @@ import socket
 import subprocess
 import threading
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from flask import jsonify, request
 from dataclasses import dataclass
 
@@ -100,21 +101,117 @@ REQUIREMENTS_FILE = PROJECT_ROOT / "requirements.txt"
 FAVOURITES_FILE = PROJECT_ROOT / "favourites.json"
 FAVOURITES_LOCK = threading.Lock()
 
+FAVOURITE_ID_FIELDS = (
+    "itemId",
+    "trackId",
+    "track_id",
+    "id",
+    "sourceId",
+    "source_id",
+)
+FAVOURITE_URL_FIELDS = (
+    "url",
+    "webpage_url",
+    "webpageUrl",
+    "original_url",
+    "originalUrl",
+)
+TRACKING_QUERY_FIELDS = {
+    "fbclid",
+    "gclid",
+    "si",
+    "utm_campaign",
+    "utm_content",
+    "utm_medium",
+    "utm_source",
+    "utm_term",
+}
+
+
+def _normalise_identity_text(value: object) -> str:
+    return " ".join(str(value or "").strip().casefold().split())
+
+
+def _url_identity_keys(value: object) -> list[str]:
+    raw = str(value or "").strip()
+    if not raw:
+        return []
+
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return [f"url:{raw}"]
+
+    host = (parsed.hostname or "").casefold()
+    if not host:
+        return [f"url:{raw}"]
+
+    if host.startswith("www."):
+        host = host[4:]
+    try:
+        port = parsed.port
+    except ValueError:
+        return [f"url:{raw}"]
+    netloc = f"{host}:{port}" if port else host
+    path = parsed.path.rstrip("/") or "/"
+    query_items = [
+        (key, query_value)
+        for key, query_value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key.casefold() not in TRACKING_QUERY_FIELDS
+    ]
+    normalised = urlunsplit(
+        (
+            (parsed.scheme or "https").casefold(),
+            netloc,
+            path,
+            urlencode(sorted(query_items)),
+            "",
+        )
+    )
+    keys = [f"url:{normalised}"]
+
+    youtube_id = ""
+    if host == "youtu.be":
+        youtube_id = path.strip("/").split("/")[0]
+    elif host in {"youtube.com", "m.youtube.com", "music.youtube.com"}:
+        youtube_id = dict(parse_qsl(parsed.query)).get("v", "")
+        if not youtube_id:
+            parts = path.strip("/").split("/")
+            if len(parts) >= 2 and parts[0].casefold() in {"embed", "shorts", "live"}:
+                youtube_id = parts[1]
+    if youtube_id:
+        keys.append(f"youtube:{youtube_id}")
+
+    if host == "soundcloud.com" or host.endswith(".soundcloud.com"):
+        keys.append(f"soundcloud:{path.casefold()}")
+
+    return keys
+
+
+def _track_identity_keys(track: dict) -> list[str]:
+    """Return every usable identity alias for a track, strongest first."""
+    keys: list[str] = []
+
+    for field in FAVOURITE_ID_FIELDS:
+        value = str(track.get(field) or "").strip()
+        if value:
+            keys.append(f"id:{value}")
+
+    for field in FAVOURITE_URL_FIELDS:
+        keys.extend(_url_identity_keys(track.get(field)))
+
+    title = _normalise_identity_text(track.get("title") or track.get("name"))
+    artist = _normalise_identity_text(track.get("uploader") or track.get("artist") or track.get("channel"))
+    if title and artist:
+        keys.append(f"meta:{title}|{artist}")
+    elif title and not keys:
+        keys.append(f"meta:{title}|")
+
+    return list(dict.fromkeys(keys))
+
 
 def _track_key(track: dict) -> str:
-    for key in (
-        "itemId",
-        "trackId",
-        "track_id",
-        "id",
-        "sourceId",
-        "source_id",
-        "url",
-        "webpage_url",
-        "webpageUrl",
-        "original_url",
-        "originalUrl",
-    ):
+    for key in (*FAVOURITE_ID_FIELDS, *FAVOURITE_URL_FIELDS):
         value = track.get(key)
         if value:
             return str(value).strip()
@@ -122,6 +219,32 @@ def _track_key(track: dict) -> str:
     title = str(track.get("title") or track.get("name") or "").strip()
     uploader = str(track.get("uploader") or track.get("artist") or track.get("channel") or "").strip()
     return f"{title}|{uploader}".strip("|")
+
+
+def _dedupe_favourites(items: list[dict]) -> list[dict]:
+    deduped: list[dict] = []
+    identities: list[set[str]] = []
+    for item in items:
+        item_keys = set(_track_identity_keys(item))
+        matching = [index for index, known in enumerate(identities) if item_keys & known]
+        if not matching:
+            deduped.append(item)
+            identities.append(item_keys)
+            continue
+
+        first = matching[0]
+        # Items are stored newest first, so preserve the first item's values while
+        # filling any identifiers or metadata that only exist on an older copy.
+        merged = {**item, **deduped[first]}
+        merged_keys = set(_track_identity_keys(merged))
+        for index in reversed(matching[1:]):
+            merged = {**deduped[index], **merged}
+            merged_keys.update(identities[index])
+            deduped.pop(index)
+            identities.pop(index)
+        deduped[first] = merged
+        identities[first] = merged_keys
+    return deduped
 
 
 def _read_favourites_unlocked() -> list[dict]:
@@ -140,7 +263,8 @@ def _read_favourites_unlocked() -> list[dict]:
     if not isinstance(items, list):
         return []
 
-    return [item for item in items if isinstance(item, dict) and _track_key(item)]
+    valid_items = [item for item in items if isinstance(item, dict) and _track_key(item)]
+    return _dedupe_favourites(valid_items)
 
 
 def _write_favourites_unlocked(items: list[dict]) -> None:
@@ -167,6 +291,9 @@ def _favourites_payload(items: list[dict]) -> dict:
         "ok": True,
         "items": items,
         "keys": [_track_key(item) for item in items],
+        "identityKeys": list(
+            dict.fromkeys(key for item in items for key in _track_identity_keys(item))
+        ),
         "file": str(FAVOURITES_FILE),
     }
 
@@ -197,17 +324,23 @@ def api_update_favourite():
     requested = data.get("favourited")
     with FAVOURITES_LOCK:
         items = _read_favourites_unlocked()
-        existing_index = next((index for index, item in enumerate(items) if _track_key(item) == key), None)
-        next_favourited = (existing_index is None) if requested is None else bool(requested)
+        requested_keys = set(_track_identity_keys(track))
+        existing_indices = [
+            index
+            for index, item in enumerate(items)
+            if requested_keys & set(_track_identity_keys(item))
+        ]
+        next_favourited = not existing_indices if requested is None else bool(requested)
 
         if next_favourited:
             saved_track = {**track, "favouritedAt": int(time.time())}
-            if existing_index is None:
-                items.insert(0, saved_track)
-            else:
-                items[existing_index] = {**items[existing_index], **saved_track}
-        elif existing_index is not None:
-            items.pop(existing_index)
+            existing_track: dict = {}
+            for index in existing_indices:
+                existing_track = {**existing_track, **items[index]}
+            items = [item for index, item in enumerate(items) if index not in existing_indices]
+            items.insert(0, {**existing_track, **saved_track})
+        elif existing_indices:
+            items = [item for index, item in enumerate(items) if index not in existing_indices]
 
         _write_favourites_unlocked(items)
 

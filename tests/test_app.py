@@ -93,6 +93,72 @@ def test_favourites_are_saved_locally(monkeypatch):
             tmp_file.unlink(missing_ok=True)
 
 
+def test_favourites_match_across_track_shapes_and_url_variants(monkeypatch):
+    favourites_file = app_module.PROJECT_ROOT / "favourites.aliases.test.json"
+    tmp_file = favourites_file.with_suffix(".json.tmp")
+    favourites_file.unlink(missing_ok=True)
+    tmp_file.unlink(missing_ok=True)
+    monkeypatch.setattr(app_module, "FAVOURITES_FILE", favourites_file)
+    client = app_module.app.test_client()
+
+    queue_track = {
+        "itemId": "queue-item-42",
+        "title": "Song A",
+        "uploader": "Artist",
+        "url": "https://www.youtube.com/watch?v=AbC123&si=share-token",
+    }
+    history_track = {
+        "track_id": "history-row-9",
+        "title": "Song A",
+        "artist": "Artist",
+        "webpage_url": "https://youtu.be/AbC123",
+    }
+
+    try:
+        added = client.post("/api/favourites", json={"track": queue_track, "favourited": True})
+        assert added.status_code == 200
+        assert "youtube:AbC123" in added.get_json()["identityKeys"]
+
+        # Adding the same song from another column enriches the saved item instead
+        # of creating a second favourite.
+        added_again = client.post("/api/favourites", json={"track": history_track, "favourited": True})
+        data = added_again.get_json()
+        assert len(data["items"]) == 1
+        assert data["items"][0]["itemId"] == "queue-item-42"
+        assert data["items"][0]["track_id"] == "history-row-9"
+
+        removed = client.post("/api/favourites", json={"track": history_track, "favourited": False})
+        assert removed.status_code == 200
+        assert removed.get_json()["items"] == []
+    finally:
+        favourites_file.unlink(missing_ok=True)
+        tmp_file.unlink(missing_ok=True)
+
+
+def test_favourites_deduplicate_legacy_cross_column_entries(monkeypatch):
+    favourites_file = app_module.PROJECT_ROOT / "favourites.dedupe.test.json"
+    try:
+        favourites_file.write_text(
+            json.dumps(
+                {
+                    "items": [
+                        {"itemId": "queue-1", "title": "Shared Song", "url": "https://example.test/song"},
+                        {"trackId": "history-2", "title": "Shared Song", "webpageUrl": "https://example.test/song"},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(app_module, "FAVOURITES_FILE", favourites_file)
+
+        data = app_module.app.test_client().get("/api/favourites").get_json()
+        assert len(data["items"]) == 1
+        assert data["items"][0]["itemId"] == "queue-1"
+        assert data["items"][0]["trackId"] == "history-2"
+    finally:
+        favourites_file.unlink(missing_ok=True)
+
+
 class FakeGitRoot:
     def __truediv__(self, name: str) -> "FakeGitRoot":
         return self
