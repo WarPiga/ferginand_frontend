@@ -227,12 +227,21 @@ def test_queue_reorder_ui_contract():
     assert "wireQueueReorderActions" in source
     assert 'data-queue-index="${index}"' in source
     assert 'data-reorderable="${canMove ? "true" : "false"}"' in source
+    assert 'class="queue-drag-handle" draggable="true"' in source
+    assert "&#9776;" in source
+    assert "const handleHtml = canMove" in source
+    assert 'node.querySelector(".queue-drag-handle[draggable=\'true\']")' in source
+    assert "handle.ondragstart" in source
+    assert "handle.ondragend" in source
+    assert 'const draggable = !isQueue &&' in source
     assert 'sendCommand(\n        "cmd.reorder_queue"' in source
     assert "{ oldIndex: from, newIndex: to }" in source
     assert "state.reorder.rollbackQueue" in source
     assert "Queue reorder denied by relay permissions." in source
     assert 'els.queuePanel.addEventListener("dragstart"' in source
-    assert 'queueRow.getAttribute("data-reorderable") !== "true"' in source
+    assert "event.target?.closest ? event.target : event.target?.parentElement" in source
+    assert 'dragSource?.closest(".queue-drag-handle[draggable=\'true\']")' in source
+    assert "queueRow && (!dragHandle || !queueRow.contains(dragHandle))" in source
     assert "event.preventDefault()" in source
 
 

@@ -613,8 +613,9 @@ cross-project work is:
 
 ### Frontend project
 
-- Queued items are draggable within the queue list for admins. The current
-  track is not part of the reorderable queue.
+- Admins reorder queued items by dragging the hamburger handle shown at the
+  end of each queue row. A drag cannot start from the rest of the row, and the
+  current track is not part of the reorderable queue.
 - On drop, the frontend sends the zero-based drag indices exposed by the
   browser drag UI:
 
@@ -643,8 +644,10 @@ cross-project work is:
 }
 ```
 
-- Drag controls are disabled for non-admin users and while a reorder command is
-  pending.
+- Drag handles are hidden for non-admin users, while disconnected from the
+  host, when fewer than two items are queued, and while a reorder command is
+  pending. Queue-originated drags outside an active handle are cancelled so a
+  queued track cannot be copied back into the queue.
 - The frontend uses optimistic visual reordering and failed `ack` responses
   revert to the last server queue. The server's `queue.updated` or `snapshot`
   remains the source of truth.

@@ -1165,12 +1165,10 @@
     const thumb = getThumb(track);
     const isQueue = mode === "queue";
     const canMove = isQueue && canReorderQueue();
-    const draggable = canMove || mode === "history" || mode === "most" || mode === "favs";
-    const dragAttrs = canMove
-      ? `draggable="true" aria-grabbed="false"`
-      : draggable
-        ? `draggable="true" data-url="${encodeURIComponent(url)}"`
-        : "";
+    const draggable = !isQueue && (mode === "history" || mode === "most" || mode === "favs");
+    const dragAttrs = draggable
+      ? `draggable="true" data-url="${encodeURIComponent(url)}"`
+      : "";
     const queueAttrs = isQueue
       ? `data-queue-index="${index}" data-reorderable="${canMove ? "true" : "false"}"`
       : "";
@@ -1179,7 +1177,7 @@
       : "";
     const queueTitle = isQueue
       ? canMove
-        ? "Drag to reorder queued tracks."
+        ? "Drag the hamburger handle to reorder queued tracks."
         : state.reorder.pending
           ? "Queue reorder is pending."
           : isAdmin()
@@ -1189,8 +1187,8 @@
     const thumbHtml = thumb
       ? `<span class="thumb-frame"><img src="${escapeHtml(thumb)}" alt=""></span>`
       : `<span class="thumb-frame"><span class="thumb-fallback">♪</span></span>`;
-    const handleHtml = isQueue
-      ? `<span class="queue-drag-handle" aria-hidden="true">${canMove ? "Move" : ""}</span>`
+    const handleHtml = canMove
+      ? `<span class="queue-drag-handle" draggable="true" aria-grabbed="false" aria-label="Drag to reorder queued tracks" title="Drag to reorder queued tracks">&#9776;</span>`
       : "";
     return `
       <div class="queue-item${queueClass}" ${dragAttrs} ${queueAttrs} title="${escapeHtml(queueTitle)}">
@@ -1975,8 +1973,10 @@
   function wireQueueReorderActions() {
     document.querySelectorAll(".queue-row").forEach((node) => {
       if (node.getAttribute("data-reorderable") !== "true") return;
+      const handle = node.querySelector(".queue-drag-handle[draggable='true']");
+      if (!handle) return;
 
-      node.ondragstart = (event) => {
+      handle.ondragstart = (event) => {
         if (!canReorderQueue()) {
           event.preventDefault();
           return;
@@ -1989,7 +1989,7 @@
 
         state.reorder.dragFromIndex = index;
         node.classList.add("dragging");
-        node.setAttribute("aria-grabbed", "true");
+        handle.setAttribute("aria-grabbed", "true");
         event.dataTransfer.setData(QUEUE_REORDER_DRAG_MIME, String(index));
         event.dataTransfer.effectAllowed = "move";
       };
@@ -2017,9 +2017,9 @@
         reorderQueue(fromIndex, toIndex);
       };
 
-      node.ondragend = () => {
+      handle.ondragend = () => {
         node.classList.remove("dragging");
-        node.setAttribute("aria-grabbed", "false");
+        handle.setAttribute("aria-grabbed", "false");
         state.reorder.dragFromIndex = null;
         clearQueueDropIndicators();
       };
@@ -2029,8 +2029,10 @@
   function wireDropTarget() {
     if (!els.queuePanel) return;
     els.queuePanel.addEventListener("dragstart", (event) => {
-      const queueRow = event.target.closest?.(".queue-row");
-      if (queueRow && queueRow.getAttribute("data-reorderable") !== "true") {
+      const dragSource = event.target?.closest ? event.target : event.target?.parentElement;
+      const queueRow = dragSource?.closest(".queue-row");
+      const dragHandle = dragSource?.closest(".queue-drag-handle[draggable='true']");
+      if (queueRow && (!dragHandle || !queueRow.contains(dragHandle))) {
         event.preventDefault();
         event.stopPropagation();
       }
