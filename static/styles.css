@@ -203,16 +203,16 @@ h1{margin:0;font-size:28px;letter-spacing:.01em}.meta{font-size:12px;color:var(-
   text-align:center;
   font-size:20px;
   line-height:1;
-  color:#bfdbfe;
-  border:1px solid rgba(14,165,233,.24);
+  color:rgba(148,163,184,.68);
+  border:1px solid transparent;
   border-radius:8px;
-  background:rgba(14,165,233,.12);
+  background:transparent;
   cursor:grab;
   user-select:none;
 }
 .queue-drag-handle:hover{
-  border-color:rgba(14,165,233,.48);
-  background:rgba(14,165,233,.20);
+  color:#cbd5e1;
+  background:rgba(148,163,184,.08);
 }
 .queue-drag-handle:active{
   cursor:grabbing;
