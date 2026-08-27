@@ -88,7 +88,12 @@ Do not commit real `.env` files.
 
 ```bash
 pytest
+node tests/optimistic-state.test.js
 ```
+
+The browser uses optimistic updates for playback, queue, seek, and favourites:
+the visible state changes immediately, while relay snapshots and local API
+responses reconcile the result in the background.
 
 ## Notes
 

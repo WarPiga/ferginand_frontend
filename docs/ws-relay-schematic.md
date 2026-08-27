@@ -526,6 +526,10 @@ Failure shape:
 
 The browser uses this to resolve or reject pending command promises.
 
+An `ack` confirms that the relay accepted the command; it is not treated as an
+authoritative playback snapshot. Mutating commands remain projected locally
+until a matching state broadcast arrives or reconciliation expires.
+
 ### `ping`
 
 Relay may send:
@@ -550,6 +554,26 @@ The browser aggressively asks for fresh state:
    the fresh-state schedule.
 4. A fresh-state retry sends `cmd.get_snapshot`, `cmd.get_history`, and
    `cmd.get_most_played`.
+
+## Optimistic UI and Reconciliation
+
+- The browser keeps relay state as an authoritative base and replays pending
+  user operations over it for rendering. Server messages never overwrite a
+  newer visible intent merely because its acknowledgement is still pending.
+- Pause/resume, seek, skip, stop, enqueue, random enqueue, queue reorder, and
+  favourites update visibly before their network request completes.
+- Enqueues with unresolved metadata appear as temporary queue rows. Known
+  search/history/favourite metadata is reused when available.
+- Playback commands are serialized in user-action order. Unsent pause/resume
+  and seek intents are coalesced, while skips and enqueues remain discrete.
+- A matching authoritative update retires the projection. Failed commands and
+  command timeouts remove it immediately and reveal the latest server state.
+- Successful commands request fresh playback state immediately, then after one
+  and three seconds. If no matching update arrives within seven seconds, the
+  projection is removed and the UI reports that server state corrected it.
+- Disconnects cancel unresolved relay projections without retrying
+  non-idempotent actions. Reconnect snapshots then repopulate authoritative
+  state. Local favourite writes continue independently through Flask.
 
 ## Known Integration Issues / Bug-Finding Checklist
 

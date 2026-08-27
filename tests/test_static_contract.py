@@ -5,6 +5,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_JS = ROOT / "static" / "app.js"
+OPTIMISTIC_JS = ROOT / "static" / "optimistic-state.js"
+STYLES_CSS = ROOT / "static" / "styles.css"
 INDEX_HTML = ROOT / "templates" / "index.html"
 
 
@@ -116,9 +118,9 @@ def test_playhead_seek_ui_contract():
     assert "SEEK_RESET_MS" in source
     assert "wirePlayheadSeek" in source
     assert "seekToPosition" in source
-    assert "resetPlayheadToServerEstimate" in source
-    assert 'sendCommand("cmd.seek", { position: target }' in source
-    assert "{ requestId, toastAck: false, timeoutMs: SEEK_RESET_MS }" in source
+    assert '"cmd.seek",\n      { position: target }' in source
+    assert 'kind: "seek"' in source
+    assert "timeoutMs: SEEK_RESET_MS" in source
     assert 'addEventListener("input", updateSeekPreview)' in source
     assert 'addEventListener("pointerup"' in source
 
@@ -196,7 +198,8 @@ def test_relay_update_handlers_accept_payload_wrapped_messages():
 def test_enqueue_payload_includes_url_and_query_aliases():
     source = APP_JS.read_text(encoding="utf-8")
 
-    assert 'sendCommand("cmd.enqueue", {' in source
+    assert '"cmd.enqueue",\n      {' in source
+    assert 'kind: "enqueue"' in source
     assert "url: cleaned" in source
     assert "query: cleaned" in source
     assert "clientId: state.profile.clientName" in source
@@ -233,11 +236,11 @@ def test_queue_reorder_ui_contract():
     assert 'node.querySelector(".queue-drag-handle[draggable=\'true\']")' in source
     assert "handle.ondragstart" in source
     assert "handle.ondragend" in source
-    assert 'const draggable = !isQueue &&' in source
-    assert 'sendCommand(\n        "cmd.reorder_queue"' in source
+    assert 'const draggable = !itemPending && !isQueue &&' in source
+    assert 'queueOptimisticCommand(\n      "cmd.reorder_queue"' in source
     assert "{ oldIndex: from, newIndex: to }" in source
-    assert "state.reorder.rollbackQueue" in source
-    assert "Queue reorder denied by relay permissions." in source
+    assert 'kind: "reorder"' in source
+    assert 'activeOptimisticOperations("reorder")' in source
     assert 'els.queuePanel.addEventListener("dragstart"' in source
     assert "event.target?.closest ? event.target : event.target?.parentElement" in source
     assert 'dragSource?.closest(".queue-drag-handle[draggable=\'true\']")' in source
@@ -260,3 +263,48 @@ def test_favourites_ui_contract():
     assert "data.identityKeys" in source
     assert 'fetch("/api/favourites"' in source
     assert "state.favourites.items" in source
+
+
+def test_optimistic_ui_contract():
+    source = APP_JS.read_text(encoding="utf-8")
+    helper = OPTIMISTIC_JS.read_text(encoding="utf-8")
+    styles = STYLES_CSS.read_text(encoding="utf-8")
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    assert '/static/optimistic-state.js?v={{ static_version }}' in html
+    assert html.index("optimistic-state.js") < html.index("app.js")
+    assert "window.FerginandOptimistic" in source
+    assert "OPTIMISTIC_RECONCILE_MS = 7000" in source
+    assert "OPTIMISTIC_SYNC_DELAYS_MS = [0, 1000, 3000]" in source
+    assert "queueOptimisticCommand" in source
+    assert "reconcileOptimisticOperations" in source
+    assert "noteAuthoritativeUpdate" in source
+    assert "Server state differed; the UI was corrected." in source
+    assert 'aria-busy="${saving ? "true" : "false"}"' in source
+    assert 'aria-busy="true"' in source
+    assert "projectPlayback" in helper
+    assert "operationMatches" in helper
+    assert "projectFavourites" in helper
+    assert ".queue-item.optimistic-pending" in styles
+    assert ".sync-pending" in styles
+    assert "prefers-reduced-motion" in styles
+
+
+def test_mutating_relay_commands_use_optimistic_dispatch():
+    source = APP_JS.read_text(encoding="utf-8")
+
+    for command in [
+        "cmd.enqueue",
+        "cmd.enqueue_random",
+        "cmd.enqueue_random_hour",
+        "cmd.pause",
+        "cmd.resume",
+        "cmd.skip",
+        "cmd.stop",
+        "cmd.seek",
+        "cmd.reorder_queue",
+    ]:
+        command_at = source.index(f'"{command}"')
+        dispatcher_at = source.rfind("queueOptimisticCommand(", 0, command_at)
+        assert dispatcher_at != -1
+        assert command_at - dispatcher_at < 120
