@@ -49,7 +49,11 @@
       <button id="btnUpdateFrontend" class="small local-action update" title="No frontend update available" disabled>✓ UI up to date</button>
       <button id="btnRestartFrontend" class="small local-action" title="Restart the local frontend server">↻ Restart UI</button>
       <button id="btnShutdownFrontend" class="small local-action danger" title="Shutdown the local frontend server">⏻ Shutdown UI</button>
-      <div id="connState" class="meta">Disconnected</div>
+      <div id="connState" class="meta connection-state is-message" aria-live="polite">
+        <span id="connPrimary" class="connection-primary">Disconnected</span>
+        <span id="connClients" class="connection-clients"></span>
+        <span id="connSync" class="connection-sync"></span>
+      </div>
     </div>
   </header>
 

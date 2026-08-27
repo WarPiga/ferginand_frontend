@@ -85,6 +85,26 @@ label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:12
   opacity:.70;
 }
 
+.connection-state{
+  display:grid;
+  grid-template-columns:9ch 11ch 20ch;
+  column-gap:1ch;
+  width:42ch;
+  justify-content:end;
+  align-items:center;
+  white-space:nowrap;
+  font-variant-numeric:tabular-nums;
+  font-feature-settings:"tnum" 1;
+}
+.connection-primary{text-align:right}
+.connection-clients,.connection-sync{text-align:left}
+.connection-state.is-message .connection-primary{
+  grid-column:1 / -1;
+  text-align:right;
+}
+.connection-state.is-message .connection-clients,
+.connection-state.is-message .connection-sync{display:none}
+
 .brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 
 .brand-logo{
@@ -634,6 +654,7 @@ h1{margin:0;font-size:28px;letter-spacing:.01em}.meta{font-size:12px;color:var(-
   .panel.col{min-height:380px}
   .player-thumb,.playhead,.playhead-time-row{width:100%}
   .player-thumb{height:300px;min-height:300px}
+  .connection-state{max-width:100%;width:42ch}
 }
 .top-search{
   position:relative;

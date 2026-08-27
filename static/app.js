@@ -29,6 +29,9 @@
     hostBadge: $("hostBadge"),
     roleBadge: $("roleBadge"),
     connState: $("connState"),
+    connPrimary: $("connPrimary"),
+    connClients: $("connClients"),
+    connSync: $("connSync"),
     lastAck: $("lastAck"),
     btnDisconnect: $("btnDisconnect"),
     q: $("q"),
@@ -754,14 +757,26 @@
       els.roleBadge.textContent = state.profile.role || "user";
       els.roleBadge.className = "badge neutral";
     }
-    if (els.connState) {
-      const users = state.relay.connectedUsers ? ` • ${state.relay.connectedUsers} client(s)` : "";
+    if (els.connState && els.connPrimary && els.connClients && els.connSync) {
       const pending = activeOptimisticOperations().length;
-      const syncing = pending ? ` • Syncing ${pending} change${pending === 1 ? "" : "s"}` : " • Synced";
-      els.connState.textContent = state.connected ? `Connected${users}${syncing}` : "Disconnected";
-      els.connState.setAttribute("aria-live", "polite");
+      els.connState.classList.toggle("is-message", !state.connected);
+      els.connPrimary.textContent = state.connected ? "Connected" : "Disconnected";
+      els.connClients.textContent = state.connected
+        ? `${state.relay.connectedUsers} client${state.relay.connectedUsers === 1 ? "" : "s"}`
+        : "";
+      els.connSync.textContent = state.connected
+        ? pending ? `Syncing ${pending} change${pending === 1 ? "" : "s"}` : "Synced"
+        : "";
     }
     setControlsEnabled();
+  }
+
+  function setConnectionStatusMessage(message) {
+    if (!els.connState || !els.connPrimary) return;
+    els.connState.classList.add("is-message");
+    els.connPrimary.textContent = message;
+    if (els.connClients) els.connClients.textContent = "";
+    if (els.connSync) els.connSync.textContent = "";
   }
 
   function clampPlayheadPosition(value, duration = playhead.duration) {
@@ -1780,7 +1795,7 @@
       const ws = new WebSocket(url);
       const connectionSeq = ++state.connectionSeq;
       state.ws = ws;
-      if (els.connState) els.connState.textContent = "Connecting…";
+      setConnectionStatusMessage("Connecting…");
 
       ws.addEventListener("open", () => {
         if (ws !== state.ws || connectionSeq !== state.connectionSeq) {
@@ -1847,7 +1862,7 @@
     if (state.manualDisconnect) return;
     if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
     const delay = Math.min(30000, 1000 * Math.pow(2, state.reconnectAttempt++));
-    if (els.connState) els.connState.textContent = `Disconnected. Reconnecting in ${Math.round(delay / 1000)}s…`;
+    setConnectionStatusMessage(`Disconnected. Reconnecting in ${Math.round(delay / 1000)}s…`);
     state.reconnectTimer = setTimeout(connect, delay);
   }
 

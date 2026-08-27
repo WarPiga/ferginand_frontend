@@ -290,6 +290,19 @@ def test_optimistic_ui_contract():
     assert "prefers-reduced-motion" in styles
 
 
+def test_connection_sync_status_uses_fixed_tabular_columns():
+    source = APP_JS.read_text(encoding="utf-8")
+    styles = STYLES_CSS.read_text(encoding="utf-8")
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    for element_id in ["connState", "connPrimary", "connClients", "connSync"]:
+        assert f'id="{element_id}"' in html
+    assert "grid-template-columns:9ch 11ch 20ch" in styles
+    assert "font-variant-numeric:tabular-nums" in styles
+    assert "setConnectionStatusMessage" in source
+    assert 'els.connSync.textContent = state.connected' in source
+
+
 def test_mutating_relay_commands_use_optimistic_dispatch():
     source = APP_JS.read_text(encoding="utf-8")
 
