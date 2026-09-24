@@ -91,7 +91,7 @@ def test_track_search_ui_contract():
     assert "ondblclick" in source
     assert "Search saved tracks or use long:" in html
     assert 'tags: state.search.tags.slice()' in source
-    assert 'raw.match(/^\\s*long:\\s+/i)' in source
+    assert 'raw.match(/^\\s*long:(?:\\s+|$)/i)' in source
     assert "LONG_TRACK_SECONDS = 10 * 60" in source
     assert 'tagPart("long")' in source
 

@@ -126,6 +126,8 @@
     search: {
       query: "",
       items: [],
+      hasMore: false,
+      requestOffset: 0,
       loading: false,
       visible: false,
       activeRequestId: "",
@@ -1097,7 +1099,7 @@
       ? `draggable="true" data-url="${encodeURIComponent(url)}" data-source-mode="search" data-source-index="${index}"`
       : "";
     const thumbHtml = thumb
-      ? `<span class="thumb-frame"><img src="${escapeHtml(thumb)}" alt=""></span>`
+      ? `<span class="thumb-frame"><img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async"></span>`
       : `<span class="thumb-frame"><span class="thumb-fallback">♪</span></span>`;
     const linkHtml = url
       ? `<a href="${escapeHtml(url)}" target="_blank" rel="noreferrer">${escapeHtml(title)}</a>`
@@ -1191,7 +1193,7 @@
   function consumeSearchTags() {
     if (!els.trackSearchInput) return;
     const raw = String(els.trackSearchInput.value || "");
-    const longMatch = raw.match(/^\s*long:\s+/i);
+    const longMatch = raw.match(/^\s*long:(?:\s+|$)/i);
     if (!longMatch) return;
 
     if (!hasSearchTag("long")) state.search.tags.push("long");
@@ -1256,19 +1258,26 @@
 
     if (els.trackSearchStatus) {
       const suffix = state.search.loading ? " • updating…" : "";
-      els.trackSearchStatus.textContent = `${items.length} result${items.length === 1 ? "" : "s"}${suffix}`;
+      els.trackSearchStatus.textContent = `${items.length}${state.search.hasMore ? "+" : ""} result${items.length === 1 ? "" : "s"}${suffix}`;
     }
 
+    const scrollTop = els.trackSearchResults.scrollTop;
     els.trackSearchResults.innerHTML = items.length
       ? items.map((item, index) => renderSearchResult(item, index)).join("")
+        + (state.search.hasMore && hasSearchTag("long") && !query && !state.search.loading
+          ? '<button type="button" class="search-load-more" data-load-more-search>Load more</button>' : "")
       : '<div class="search-empty">No saved tracks matched that search.</div>';
     wireDynamicActions();
+    els.trackSearchResults.querySelector("[data-load-more-search]")?.addEventListener("click", () => runTrackSearch(state.search.items.length));
     fitRenderedThumbs(els.trackSearchResults);
     wireSourceIconFallbacks(els.trackSearchResults);
+    els.trackSearchResults.scrollTop = scrollTop;
   }
 
   function resetSearchResults(message = "") {
     state.search.items = [];
+    state.search.hasMore = false;
+    state.search.requestOffset = 0;
     state.search.loading = false;
     state.search.error = message;
     state.search.activeRequestId = "";
@@ -1283,8 +1292,9 @@
     return true;
   }
 
-  async function runTrackSearch() {
+  async function runTrackSearch(offset = 0) {
     const query = getSearchQuery();
+    if (offset && (!hasSearchTag("long") || query || state.search.loading || !state.search.hasMore)) return;
     if (!hasSearchCriteria()) {
       resetSearchResults("");
       return;
@@ -1302,6 +1312,11 @@
 
     const requestId = newRequestId();
     state.search.query = query;
+    if (!offset) {
+      state.search.items = [];
+      state.search.hasMore = false;
+    }
+    state.search.requestOffset = offset;
     state.search.loading = true;
     state.search.visible = true;
     state.search.activeRequestId = requestId;
@@ -1315,6 +1330,7 @@
           query,
           tags: state.search.tags.slice(),
           limit: SEARCH_LIMIT,
+          offset,
           clientId: state.profile.clientName || state.profile.requestedBy || "web-client",
         },
         { requestId, toastAck: false, timeoutMs: 10000 }
@@ -1339,7 +1355,11 @@
     const query = getSearchQuery();
     state.search.visible = true;
     state.search.query = query;
+    state.search.items = [];
+    state.search.hasMore = false;
+    state.search.activeRequestId = "";
     state.search.error = "";
+    els.trackSearchResults.scrollTop = 0;
 
     if (state.search.debounceTimer) clearTimeout(state.search.debounceTimer);
 
@@ -1357,19 +1377,21 @@
     const requestId = message?.requestId || "";
     const query = String(message?.query || message?.payload?.query || state.search.query || "");
 
-    if (state.search.activeRequestId && requestId && requestId !== state.search.activeRequestId) {
-      return;
-    }
+    if (requestId && requestId !== state.search.activeRequestId) return;
+    const offset = Number(message?.offset ?? message?.payload?.offset ?? 0);
+    if (offset !== state.search.requestOffset) return;
 
     if (query && query !== getSearchQuery()) {
       return;
     }
 
-    state.search.items = Array.isArray(message?.items)
+    const page = Array.isArray(message?.items)
       ? message.items
       : Array.isArray(message?.payload?.items)
         ? message.payload.items
         : [];
+    state.search.items = offset ? state.search.items.concat(page) : page;
+    state.search.hasMore = Boolean(message?.hasMore ?? message?.payload?.hasMore);
     state.search.query = query;
     state.search.loading = false;
     state.search.visible = true;
