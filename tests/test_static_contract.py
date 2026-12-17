@@ -88,7 +88,9 @@ def test_track_search_ui_contract():
     assert "applySearchSnapshot" in source
     assert "requestId = options.requestId" in source
     assert 'draggable="true" data-url' in source
-    assert "ondblclick" in source
+    assert 'addEventListener("dblclick", enqueueRenderedTrack)' in source
+    assert 'inputmode="search"' in html
+    assert 'type="search"' not in html
     assert "Search saved tracks or use long:" in html
     assert 'tags: state.search.tags.slice()' in source
     assert 'raw.match(/^\\s*long:(?:\\s+|$)/i)' in source
@@ -102,8 +104,9 @@ def test_random_song_ui_contract():
 
     assert 'id="btnRandom"' in html
     assert 'id="btnRandomHour"' in html
-    assert "enqueueRandomSong" in source
-    assert "enqueueRandomHour" in source
+    assert 'aria-label="Queue a random song"' in html
+    assert 'aria-label="Queue one hour of random songs"' in html
+    assert 'function enqueueRandom(' in source
     assert '"cmd.enqueue_random"' in source
     assert '"cmd.enqueue_random_hour"' in source
 
@@ -115,12 +118,10 @@ def test_playhead_seek_ui_contract():
     assert 'id="playheadSeek"' in html
     assert 'type="range"' in html
     assert 'aria-label="Seek playback position"' in html
-    assert "SEEK_RESET_MS" in source
     assert "wirePlayheadSeek" in source
     assert "seekToPosition" in source
     assert '"cmd.seek",\n      { position: target }' in source
     assert 'kind: "seek"' in source
-    assert "timeoutMs: SEEK_RESET_MS" in source
     assert 'addEventListener("input", updateSeekPreview)' in source
     assert 'addEventListener("pointerup"' in source
 
@@ -153,14 +154,14 @@ def test_playhead_uses_host_position_anchor_not_started_at():
     assert "positionMs" in source
     assert "positionUpdatedAt" in source
     assert "now?.paused !== false" in source
-    assert "startedAt" not in source
+    assert "startedAt" not in source.split("function syncPlayheadFromState", 1)[1].split("function tickPlayhead", 1)[0]
 
 
 def test_playhead_does_not_mix_browser_and_host_wall_clocks():
     source = APP_JS.read_text(encoding="utf-8")
 
     assert "function monotonicNowMs()" in source
-    assert "const computedElapsed = hostPosition;" in source
+    assert "const hostPosition = getHostPosition(now);" in source
     assert "currentUnix - positionUpdatedAt" not in source
     assert "const nowMs = monotonicNowMs();" in source
 
@@ -173,9 +174,9 @@ def test_reconnect_requests_playhead_snapshot_immediately():
     assert "playhead-reconnect-" in source
     assert '"cmd.get_snapshot"' in source
     assert 'sendRaw({ type: "snapshot", requestId: newPlayheadSnapshotRequestId() })' in source
-    assert 'sendRaw({ type: "hello", role: profile.role, clientName: profile.clientName, serverId: profile.serverId, protocol: PROTOCOL_VERSION });\n        requestPlaybackSnapshot();' in source
-    assert "requestPlaybackSnapshot();\n    state.resyncTimers" in source
-    assert "const RESYNC_RETRY_DELAYS_MS = [1000, 3000, 7000]" in source
+    assert '{ playbackOnly: true }' in source
+    assert 'if (state.snapshotRequest) return state.snapshotRequest;' in source
+    assert 'if (state.relay.hostConnected) scheduleFreshPlaybackStateRequests();' in source
 
 
 def test_relay_update_handlers_accept_payload_wrapped_messages():
@@ -229,23 +230,13 @@ def test_queue_reorder_ui_contract():
     assert "canReorderQueue" in source
     assert "wireQueueReorderActions" in source
     assert 'data-queue-index="${index}"' in source
-    assert 'data-reorderable="${canMove ? "true" : "false"}"' in source
-    assert 'class="queue-drag-handle" draggable="true"' in source
-    assert "&#9776;" in source
-    assert "const handleHtml = canMove" in source
-    assert 'node.querySelector(".queue-drag-handle[draggable=\'true\']")' in source
-    assert "handle.ondragstart" in source
-    assert "handle.ondragend" in source
-    assert 'const draggable = !itemPending && !isQueue &&' in source
-    assert 'queueOptimisticCommand(\n      "cmd.reorder_queue"' in source
-    assert "{ oldIndex: from, newIndex: to }" in source
-    assert 'kind: "reorder"' in source
+    assert 'data-queue-id=' in source
+    assert 'class="queue-drag-handle"' in source
+    assert 'sourceQueueItemId: queue[from].queueItemId' in source
+    assert 'targetQueueItemId: queue[to].queueItemId' in source
     assert 'activeOptimisticOperations("reorder")' in source
-    assert 'els.queuePanel.addEventListener("dragstart"' in source
-    assert "event.target?.closest ? event.target : event.target?.parentElement" in source
-    assert 'dragSource?.closest(".queue-drag-handle[draggable=\'true\']")' in source
-    assert "queueRow && (!dragHandle || !queueRow.contains(dragHandle))" in source
-    assert "event.preventDefault()" in source
+    assert 'els.queue.addEventListener("dragstart"' in source
+    assert '"ArrowUp", "ArrowDown"' in source
 
 
 def test_favourites_ui_contract():
@@ -275,11 +266,14 @@ def test_optimistic_ui_contract():
     assert html.index("optimistic-state.js") < html.index("app.js")
     assert "window.FerginandOptimistic" in source
     assert "OPTIMISTIC_RECONCILE_MS = 7000" in source
-    assert "OPTIMISTIC_SYNC_DELAYS_MS = [0, 1000, 3000]" in source
+    assert 'type === "command.completed"' in source
+    assert 'message.payload?.completionExpected' in source
+    assert 'requestAnimationFrame(renderFrame)' in source
+    assert 'function renderKeyedRows' in source
     assert "queueOptimisticCommand" in source
     assert "reconcileOptimisticOperations" in source
     assert "noteAuthoritativeUpdate" in source
-    assert "Server state differed; the UI was corrected." in source
+    assert "Could not confirm the change. Showing the latest host state." in source
     assert 'aria-busy="${saving ? "true" : "false"}"' in source
     assert 'aria-busy="true"' in source
     assert "projectPlayback" in helper

@@ -10,11 +10,9 @@
   const SEARCH_RATE_WINDOW_MS = 2000;
   const SEARCH_RATE_MAX = 7;
   const LONG_TRACK_SECONDS = 10 * 60;
-  const RESYNC_RETRY_DELAYS_MS = [1000, 3000, 7000];
   const FRONTEND_UPDATE_CHECK_MS = 5 * 60 * 1000;
-  const SEEK_RESET_MS = 2500;
   const OPTIMISTIC_RECONCILE_MS = 7000;
-  const OPTIMISTIC_SYNC_DELAYS_MS = [0, 1000, 3000];
+  const COMPLETION_TIMEOUT_MS = 5 * 60 * 1000;
   const QUEUE_REORDER_DRAG_MIME = "application/x-ferginand-queue-index";
   const optimistic = window.FerginandOptimistic;
   if (!optimistic) throw new Error("Optimistic state helper failed to load");
@@ -76,15 +74,15 @@
   const state = {
     ws: null,
     connected: false,
+    connectionMessage: "Disconnected",
     manualDisconnect: false,
     connectionSeq: 0,
     reconnectAttempt: 0,
-    playheadReconnectSeq: 0,
     reconnectTimer: null,
     heartbeatTimer: null,
     playheadTimer: null,
     frontendUpdateTimer: null,
-    resyncTimers: [],
+    snapshotRequest: null,
     pending: new Map(),
     profile: {
       relayUrl: "",
@@ -96,6 +94,7 @@
     },
     relay: {
       hostConnected: false,
+      hostReady: false,
       connectedUsers: 0,
     },
     playback: {
@@ -108,20 +107,22 @@
     optimistic: {
       operations: [],
       deadlines: new Map(),
-      syncTimers: new Set(),
+      syncTimer: null,
       lanes: new Map(),
       serverRevision: { status: 0, now: 0, queue: 0, history: 0 },
     },
     favourites: {
       items: [],
       keys: new Set(),
-      lanes: new Map(),
+      writeQueue: Promise.resolve(),
+      writeVersion: 0,
     },
     view: {
       historyMostTab: "most",
     },
     reorder: {
       dragFromIndex: null,
+      dragItemId: "",
     },
     search: {
       query: "",
@@ -137,6 +138,7 @@
       tags: [],
     },
     randomPending: false,
+    queueInputVersion: 0,
     frontend: {
       checkingUpdate: false,
       updateAvailable: false,
@@ -148,7 +150,7 @@
     },
     page: {
       visible: document.visibilityState !== "hidden",
-      renderPending: false,
+      renderFrame: null,
       needsFreshPlaybackState: false,
       needsFrontendUpdateCheck: false,
     },
@@ -168,6 +170,14 @@
     anchorUpdatedAt: 0,
     lastTickMs: 0,
   };
+  let favouriteProjection = null;
+  const renderedRows = new WeakMap();
+  const renderedTracks = new WeakMap();
+  let renderedNow = null;
+  const listInputs = new WeakMap();
+  const renderedThumbnails = new WeakMap();
+  const renderedContent = new WeakMap();
+  const queueDurations = new WeakMap();
 
   function activeOptimisticOperations(kind = "") {
     return state.optimistic.operations.filter((op) => !op.cancelled && (!kind || op.kind === kind));
@@ -181,11 +191,19 @@
   }
 
   function getProjectedFavourites() {
-    return optimistic.projectFavourites(
+    const operations = activeOptimisticOperations("favourite");
+    if (favouriteProjection?.items === state.favourites.items &&
+        operations.length === favouriteProjection.operations.length &&
+        operations.every((op, index) => op === favouriteProjection.operations[index])) {
+      return favouriteProjection.value;
+    }
+    const value = optimistic.projectFavourites(
       { items: state.favourites.items, keys: state.favourites.keys },
-      activeOptimisticOperations("favourite"),
+      operations,
       getTrackIdentityKeys
     );
+    favouriteProjection = { items: state.favourites.items, operations, value };
+    return value;
   }
 
   function clearOptimisticDeadline(operationId) {
@@ -212,7 +230,7 @@
       cancelled: false,
       ...operation,
     };
-    state.optimistic.operations.push(op);
+    state.optimistic.operations = [...state.optimistic.operations, op];
     renderAll();
     return op;
   }
@@ -256,8 +274,10 @@
     });
 
     operations.forEach((op, index) => {
-      if (op.kind === "favourite" || removeIds.has(op.id)) return;
+      if (op.kind === "favourite" || removeIds.has(op.id) || !op.sent) return;
       op.serverChanged = operationHasServerChange(op);
+      if (op.kind === "enqueue" && !op.acked) return;
+      if (!op.serverChanged && !op.acked) return;
       if (!optimistic.operationMatches(op, state.playback, getTrackIdentityKeys)) return;
       op.effectObserved = true;
       if (op.sequentialLane && op.lane) {
@@ -291,19 +311,25 @@
   }
 
   function scheduleOptimisticSync() {
-    OPTIMISTIC_SYNC_DELAYS_MS.forEach((delay) => {
-      const timer = setTimeout(() => {
-        state.optimistic.syncTimers.delete(timer);
-        if (state.connected) requestFreshPlaybackState({ force: true });
-      }, delay);
-      state.optimistic.syncTimers.add(timer);
-    });
+    if (state.optimistic.syncTimer !== null) return;
+    state.optimistic.syncTimer = setTimeout(() => {
+      state.optimistic.syncTimer = null;
+      if (state.relay.hostConnected) requestPlaybackSnapshot();
+    }, 750);
   }
 
   function acknowledgeOptimisticOperation(operation, ack) {
     if (!state.optimistic.operations.includes(operation) || operation.cancelled) return;
     operation.acked = true;
     operation.ack = ack;
+    if (operation.kind === "enqueue" && (ack?.type === "command.completed" || ack?.payload?.queued)) {
+      const { queueItemId, randomHour } = ack.payload || {};
+      const found = queueItemId && [state.playback.now, ...state.playback.queue].some((track) => track?.queueItemId === queueItemId);
+      const queueChanged = state.optimistic.serverRevision.queue > operation.baselineRevision.queue;
+      removeOptimisticOperation(operation.id);
+      if (!found && !(randomHour && queueChanged)) scheduleOptimisticSync();
+      return;
+    }
     if (reconcileOptimisticOperations()) renderAll();
     if (!state.optimistic.operations.includes(operation)) return;
 
@@ -316,30 +342,51 @@
         getTrackIdentityKeys
       );
       removeOptimisticOperation(operation.id);
-      if (!matched) toast("Server state differed; the UI was corrected.", false);
-    }, OPTIMISTIC_RECONCILE_MS);
+      if (!matched) {
+        scheduleOptimisticSync();
+        toast("Could not confirm the change. Showing the latest host state.", false);
+      }
+    }, ack?.payload?.deferred ? COMPLETION_TIMEOUT_MS : OPTIMISTIC_RECONCILE_MS);
     state.optimistic.deadlines.set(operation.id, deadline);
   }
 
   function failOptimisticOperation(operation, error, fallbackMessage) {
     if (!state.optimistic.operations.includes(operation)) return;
     removeOptimisticOperation(operation.id);
-    requestFreshPlaybackState({ force: true });
+    restoreQueueInput(operation);
+    scheduleOptimisticSync();
     toast(error?.message || fallbackMessage || "Change could not be synced.", false);
   }
 
   function queueOptimisticCommand(type, payload, operation, options = {}) {
+    if (!canUseHost()) {
+      toast("Connect to the host to make changes.", false);
+      return Promise.resolve(null);
+    }
     const op = addOptimisticOperation(operation);
     const lane = options.lane || "";
     const previous = lane ? state.optimistic.lanes.get(lane) : null;
     const run = (previous || Promise.resolve()).catch(() => {}).then(async () => {
       if (op.cancelled || !state.optimistic.operations.includes(op)) return null;
+      op.baselineRevision = { ...state.optimistic.serverRevision };
+      if (op.dynamicQueue) {
+        const earlier = activeOptimisticOperations();
+        const playback = optimistic.projectPlayback(state.playback, earlier.slice(0, earlier.indexOf(op)));
+        const next = playback.queue[0];
+        op.expectedNowKeys = getTrackIdentityKeys(next);
+        op.expectedNowQueueItemId = next?.queueItemId;
+        op.expectedQueueKeys = playback.queue.slice(1).map(queueMatchKey);
+      }
       op.sent = true;
       try {
         const ack = await sendCommand(type, payload, {
           requestId: op.requestId,
           toastAck: false,
           timeoutMs: options.timeoutMs,
+          onAccepted: () => {
+            if (op.kind === "enqueue" && op.label === "Adding…") op.label = "Waiting for playback…";
+            renderAll();
+          },
         });
         acknowledgeOptimisticOperation(op, ack);
         return ack;
@@ -363,14 +410,17 @@
     const kept = preserveFavourites
       ? state.optimistic.operations.filter((op) => op.kind === "favourite")
       : [];
-    state.optimistic.operations
-      .filter((op) => !kept.includes(op))
-      .forEach((op) => { op.cancelled = true; });
+    const removed = state.optimistic.operations.filter((op) => !kept.includes(op));
+    for (const op of removed.slice().reverse()) {
+      op.cancelled = true;
+      restoreQueueInput(op);
+    }
+    if (removed.some((op) => op.sent)) toast("Connection lost before changes could be confirmed.", false);
     state.optimistic.operations = kept;
     state.optimistic.deadlines.forEach((timer) => clearTimeout(timer));
     state.optimistic.deadlines.clear();
-    state.optimistic.syncTimers.forEach((timer) => clearTimeout(timer));
-    state.optimistic.syncTimers.clear();
+    clearTimeout(state.optimistic.syncTimer);
+    state.optimistic.syncTimer = null;
     state.optimistic.lanes.clear();
   }
 
@@ -412,17 +462,17 @@
   }
 
   function newRequestId() {
-    if (crypto?.randomUUID) return crypto.randomUUID();
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
     return `req_${Date.now()}_${Math.random().toString(16).slice(2)}`;
   }
 
   function newPlayheadSnapshotRequestId() {
-    state.playheadReconnectSeq += 1;
-    return `playhead-reconnect-${state.playheadReconnectSeq}`;
+    return `playhead-reconnect-${newRequestId()}`;
   }
 
   function getTrackUrl(t) {
-    return String(t?.url || t?.webpage_url || t?.webpageUrl || t?.original_url || t?.originalUrl || "");
+    const url = String(t?.url || t?.webpage_url || t?.webpageUrl || t?.original_url || t?.originalUrl || "").trim();
+    return /^https?:\/\//i.test(url) ? url : "";
   }
 
   function getTrackTitle(t) {
@@ -498,13 +548,6 @@
         return escapeHtml(part);
       })
       .join('<span class="meta-sep"> • </span>');
-  }
-
-  function wireSourceIconFallbacks(root = document) {
-    root.querySelectorAll(".source-mark img").forEach((img) => {
-      img.onerror = () => { img.hidden = true; };
-      if (img.complete && img.naturalWidth === 0) img.hidden = true;
-    });
   }
 
   function secondsFromTimestamp(value) {
@@ -629,11 +672,9 @@
   }
 
   function favouriteButtonHtml(track, mode, index = 0) {
-    const key = getFavouriteKey(track);
-    if (!key) return "";
-
-    const active = isFavourited(track);
     const identities = getTrackIdentityKeys(track);
+    if (!identities.length) return "";
+    const active = identities.some((key) => getProjectedFavourites().keys.has(key));
     const saving = activeOptimisticOperations("favourite")
       .some((op) => identities.some((identity) => op.identityKeys?.includes(identity)));
     const label = active ? "Remove from favourites" : "Add to favourites";
@@ -729,8 +770,12 @@
     return url.toString();
   }
 
+  function canUseHost() {
+    return state.connected && state.relay.hostConnected && state.relay.hostReady;
+  }
+
   function setControlsEnabled() {
-    const canUse = state.connected && !!state.relay.hostConnected;
+    const canUse = canUseHost();
     const isAdmin = state.profile.role === "admin";
     [
       els.q,
@@ -739,7 +784,6 @@
       els.btnRandomHour,
       els.btnPlayPause,
       els.btnSkip,
-      els.trackSearchInput,
     ].forEach((el) => {
       if (el) el.disabled = !canUse;
     });
@@ -748,8 +792,8 @@
     if (els.btnStop) els.btnStop.disabled = !canUse || !isAdmin;
     const enqueuePending = activeOptimisticOperations("enqueue").length > 0;
     if (els.btnAdd) els.btnAdd.setAttribute("aria-busy", enqueuePending ? "true" : "false");
-    if (els.btnRandom) els.btnRandom.setAttribute("aria-busy", state.randomPending ? "true" : "false");
-    if (els.btnRandomHour) els.btnRandomHour.setAttribute("aria-busy", state.randomPending ? "true" : "false");
+    if (els.btnRandom) els.btnRandom.setAttribute("aria-busy", state.randomPending === "song" ? "true" : "false");
+    if (els.btnRandomHour) els.btnRandomHour.setAttribute("aria-busy", state.randomPending === "hour" ? "true" : "false");
   }
 
   function renderConnection() {
@@ -762,23 +806,20 @@
     if (els.connState && els.connPrimary && els.connClients && els.connSync) {
       const pending = activeOptimisticOperations().length;
       els.connState.classList.toggle("is-message", !state.connected);
-      els.connPrimary.textContent = state.connected ? "Connected" : "Disconnected";
+      els.connPrimary.textContent = state.connected ? "Connected" : state.connectionMessage;
       els.connClients.textContent = state.connected
         ? `${state.relay.connectedUsers} client${state.relay.connectedUsers === 1 ? "" : "s"}`
         : "";
       els.connSync.textContent = state.connected
-        ? pending ? `Syncing ${pending} change${pending === 1 ? "" : "s"}` : "Synced"
+        ? pending ? `Syncing ${pending} change${pending === 1 ? "" : "s"}` : canUseHost() ? "Synced" : ""
         : "";
     }
     setControlsEnabled();
   }
 
   function setConnectionStatusMessage(message) {
-    if (!els.connState || !els.connPrimary) return;
-    els.connState.classList.add("is-message");
-    els.connPrimary.textContent = message;
-    if (els.connClients) els.connClients.textContent = "";
-    if (els.connSync) els.connSync.textContent = "";
+    state.connectionMessage = message;
+    renderAll();
   }
 
   function clampPlayheadPosition(value, duration = playhead.duration) {
@@ -788,8 +829,7 @@
 
   function canSeekPlayback(duration = playhead.duration) {
     const playback = getProjectedPlayback();
-    return state.connected &&
-      !!state.relay.hostConnected &&
+    return canUseHost() && isAdmin() &&
       !!playback.now &&
       Number(duration) > 0;
   }
@@ -837,11 +877,19 @@
       }
     }
 
-    (Array.isArray(playback.queue) ? playback.queue : []).forEach((track) => {
-      const duration = getDuration(track);
-      if (duration > 0) seconds += duration;
-      else hasUnknownDuration = true;
-    });
+    const queue = playback.queue;
+    let queued = queueDurations.get(queue);
+    if (!queued) {
+      queued = { seconds: 0, hasUnknownDuration: false };
+      for (const track of queue) {
+        const duration = getDuration(track);
+        if (duration > 0) queued.seconds += duration;
+        else queued.hasUnknownDuration = true;
+      }
+      queueDurations.set(queue, queued);
+    }
+    seconds += queued.seconds;
+    hasUnknownDuration ||= queued.hasUnknownDuration;
 
     return { seconds, hasUnknownDuration };
   }
@@ -869,10 +917,10 @@
 
   function syncPlayheadFromState() {
     const now = getProjectedPlayback().now;
-    const key = getTrackKey(now);
+    const key = now?.queueItemId || getTrackKey(now);
     const duration = getDuration(now);
     const paused = now?.paused !== false;
-    const playing = !!now && !paused;
+    const playing = canUseHost() && !!now && !paused;
     const hostPosition = getHostPosition(now);
     const positionUpdatedAt = getPositionUpdatedAt(now);
     const nowMs = monotonicNowMs();
@@ -899,7 +947,9 @@
     // calculating elapsed time: the browser and playback host can have clocks
     // that differ by many seconds. Anchor at receipt and advance locally using
     // the monotonic clock instead.
-    const computedElapsed = hostPosition;
+    const previewingPlayState = activeOptimisticOperations("set-playing").some((op) => !op.effectObserved);
+    const computedElapsed = previewingPlayState && now !== state.playback.now && key === playhead.key &&
+      !activeOptimisticOperations("seek").some((op) => !op.effectObserved) ? playhead.elapsed : hostPosition;
 
     if (key !== playhead.key) {
       playhead.key = key;
@@ -926,11 +976,10 @@
 
   function tickPlayhead() {
     const nowMs = monotonicNowMs();
-    if (playhead.playing) {
-      const dt = Math.max(0, (nowMs - playhead.lastTickMs) / 1000);
-      playhead.elapsed += dt;
-      if (playhead.duration > 0) playhead.elapsed = Math.min(playhead.elapsed, playhead.duration);
-    }
+    if (!playhead.playing) return;
+    const dt = Math.max(0, (nowMs - playhead.lastTickMs) / 1000);
+    playhead.elapsed += dt;
+    if (playhead.duration > 0) playhead.elapsed = Math.min(playhead.elapsed, playhead.duration);
     playhead.lastTickMs = nowMs;
     setPlayheadUI(playhead.elapsed, playhead.duration);
   }
@@ -941,6 +990,8 @@
 
   function setThumbImage(container, url, isPlaceholder = false) {
     if (!container) return;
+    if (renderedThumbnails.get(container) === url) return;
+    renderedThumbnails.set(container, url);
 
     container.innerHTML = "";
     container.textContent = "";
@@ -951,11 +1002,9 @@
     img.alt = "";
     img.loading = "eager";
     img.decoding = "async";
-    img.onload = () => fitThumbImage(img);
-
     img.onerror = () => {
       const placeholder = getPlaceholderThumbnail();
-      if (img.src !== placeholder) {
+      if (img.getAttribute("src") !== placeholder) {
         img.src = placeholder;
         container.classList.add("placeholder");
       }
@@ -963,34 +1012,6 @@
     img.src = url;
 
     container.appendChild(img);
-    if (img.complete) fitThumbImage(img);
-  }
-
-  function fitThumbImage(img) {
-    const frame = img?.parentElement;
-    if (!img || !frame) return;
-
-    const frameRatio = frame.clientWidth && frame.clientHeight
-      ? frame.clientWidth / frame.clientHeight
-      : 1;
-    const imageRatio = img.naturalWidth && img.naturalHeight
-      ? img.naturalWidth / img.naturalHeight
-      : frameRatio;
-
-    if (imageRatio >= frameRatio) {
-      img.style.width = "100%";
-      img.style.height = "auto";
-    } else {
-      img.style.width = "auto";
-      img.style.height = "100%";
-    }
-  }
-
-  function fitRenderedThumbs(root = document) {
-    root.querySelectorAll(".thumb-frame img, .player-thumb img").forEach((img) => {
-      if (img.complete) fitThumbImage(img);
-      else img.addEventListener("load", () => fitThumbImage(img), { once: true });
-    });
   }
 
   function renderThumb(container, track) {
@@ -1001,17 +1022,17 @@
     setThumbImage(container, thumb || placeholder, !thumb);
   }
 
-  function renderPlayer() {
-    const playback = getProjectedPlayback();
+  function renderPlayer(playback) {
     const now = playback.now;
+    renderedNow = now;
     const statusName = String(playback.status?.state || (state.connected ? "idle" : "offline"));
     const playbackOps = activeOptimisticOperations();
     const playerPending = playbackOps.some((op) => ["set-playing", "seek", "skip", "stop"].includes(op.kind));
     if (els.stateLine) els.stateLine.textContent = `State: ${statusName}${playerPending ? " • syncing" : ""}`;
 
     if (!now) {
-      if (els.nowTitle) els.nowTitle.textContent = "Nothing playing";
-      if (els.nowSub) els.nowSub.textContent = "";
+      renderContent(els.nowTitle, "Nothing playing");
+      renderContent(els.nowSub, "");
       renderThumb(els.nowThumbLarge, null);
       syncPlayheadFromState();
     } else {
@@ -1021,7 +1042,7 @@
         const titleHtml = url
           ? `<a href="${escapeHtml(url)}" target="_blank" rel="noreferrer">${escapeHtml(title)}</a>`
           : escapeHtml(title);
-        els.nowTitle.innerHTML = `<span class="title-text">${titleHtml}</span>${favouriteButtonHtml(now, "now", 0)}`;
+        renderContent(els.nowTitle, `<span class="title-text">${titleHtml}</span>${favouriteButtonHtml(now, "now", 0)}`);
       }
       const bits = [];
       const source = getSourceLabel(now);
@@ -1029,7 +1050,7 @@
       if (now.uploader) bits.push(String(now.uploader));
       const requestedBy = getRequestedBy(now);
       if (requestedBy && !["web", "web-user"].includes(requestedBy.toLowerCase())) bits.push(requestedBy);
-      if (els.nowSub) els.nowSub.innerHTML = metaHtml(bits);
+      renderContent(els.nowSub, metaHtml(bits));
       renderThumb(els.nowThumbLarge, now);
       syncPlayheadFromState();
     }
@@ -1126,8 +1147,7 @@
   function canReorderQueue() {
     const queue = getProjectedPlayback().queue;
     return isAdmin() &&
-      state.connected &&
-      !!state.relay.hostConnected &&
+      canUseHost() &&
       !activeOptimisticOperations("reorder").length &&
       queue.length > 1 &&
       !queue.some((item) => item.__optimisticPending);
@@ -1136,6 +1156,10 @@
   function rememberServerQueue(queue) {
     const nextQueue = Array.isArray(queue) ? queue : [];
     state.playback.queue = nextQueue;
+  }
+
+  function queueMatchKey(track) {
+    return track.queueItemId || getTrackIdentityKeys(track)[0] || getTrackKey(track);
   }
 
   async function reorderQueue(fromIndex, toIndex) {
@@ -1155,14 +1179,18 @@
     const requestId = newRequestId();
     await queueOptimisticCommand(
       "cmd.reorder_queue",
-      { oldIndex: from, newIndex: to },
+      {
+        oldIndex: from, newIndex: to,
+        ...(queue[from].queueItemId && { sourceQueueItemId: queue[from].queueItemId }),
+        ...(queue[to].queueItemId && { targetQueueItemId: queue[to].queueItemId }),
+      },
       {
         id: requestId,
         requestId,
         kind: "reorder",
         fromIndex: from,
         toIndex: to,
-        expectedQueueKeys: expectedQueue.map((track) => getTrackIdentityKeys(track)[0] || getTrackKey(track)),
+        expectedQueueKeys: expectedQueue.map(queueMatchKey),
         reconcileDomains: ["queue"],
         baselineRevision: { ...state.optimistic.serverRevision },
         baselineStructure: playbackStructureSignature(),
@@ -1217,7 +1245,6 @@
     const query = getSearchQuery();
     const usable = state.connected && !!state.relay.hostConnected;
     renderSearchTags();
-    els.trackSearchInput.disabled = !usable;
     if (els.trackSearchClear) els.trackSearchClear.hidden = !query && state.search.tags.length === 0;
 
     if (!state.search.visible) {
@@ -1227,51 +1254,33 @@
 
     els.trackSearchPanel.hidden = false;
 
+    const items = state.search.items;
+    const count = `${items.length}${state.search.hasMore ? "+" : ""} result${items.length === 1 ? "" : "s"}`;
+    let status = count;
+    let empty = "No saved tracks matched that search.";
     if (!usable) {
-      if (els.trackSearchStatus) els.trackSearchStatus.textContent = "Connect to host first";
-      els.trackSearchResults.innerHTML = '<div class="search-empty">Search becomes available after the host is online.</div>';
-      return;
+      status = items.length ? `${count} · offline` : "Host offline";
+      empty = "Search resumes when the host is online.";
+    } else if (!hasSearchCriteria()) {
+      status = `Type at least ${SEARCH_MIN_QUERY} characters`;
+      empty = "Search by title or artist, or use long: for tracks at least 10 minutes long.";
+    } else if (state.search.error) {
+      status = state.search.error;
+      empty = state.search.error;
+    } else if (state.search.loading) {
+      status = items.length ? `${count} · loading more…` : "Searching…";
+      empty = "";
     }
-
-    if (!hasSearchCriteria()) {
-      if (els.trackSearchStatus) els.trackSearchStatus.textContent = `Type at least ${SEARCH_MIN_QUERY} characters`;
-      els.trackSearchResults.innerHTML = '<div class="search-empty">Start typing a title or artist, or use <strong>long: </strong> for tracks at least 10 minutes long.</div>';
-      return;
-    }
-
-    if (state.search.error) {
-      if (els.trackSearchStatus) els.trackSearchStatus.textContent = "Search blocked";
-      els.trackSearchResults.innerHTML = `<div class="search-empty error">${escapeHtml(state.search.error)}</div>`;
-      return;
-    }
-
-    const items = Array.isArray(state.search.items) ? state.search.items : [];
-
-    if (state.search.loading && !items.length) {
-      if (els.trackSearchStatus) els.trackSearchStatus.textContent = "Searching…";
-      els.trackSearchResults.innerHTML = `
-        <div class="search-skeleton"></div>
-        <div class="search-skeleton short"></div>
-        <div class="search-skeleton"></div>`;
-      return;
-    }
-
-    if (els.trackSearchStatus) {
-      const suffix = state.search.loading ? " • updating…" : "";
-      els.trackSearchStatus.textContent = `${items.length}${state.search.hasMore ? "+" : ""} result${items.length === 1 ? "" : "s"}${suffix}`;
-    }
-
-    const scrollTop = els.trackSearchResults.scrollTop;
-    els.trackSearchResults.innerHTML = items.length
-      ? items.map((item, index) => renderSearchResult(item, index)).join("")
-        + (state.search.hasMore && hasSearchTag("long") && !query && !state.search.loading
-          ? '<button type="button" class="search-load-more" data-load-more-search>Load more</button>' : "")
-      : '<div class="search-empty">No saved tracks matched that search.</div>';
-    wireDynamicActions();
-    els.trackSearchResults.querySelector("[data-load-more-search]")?.addEventListener("click", () => runTrackSearch(state.search.items.length));
-    fitRenderedThumbs(els.trackSearchResults);
-    wireSourceIconFallbacks(els.trackSearchResults);
-    els.trackSearchResults.scrollTop = scrollTop;
+    if (els.trackSearchStatus?.textContent !== status) els.trackSearchStatus.textContent = status;
+    const footer = usable && items.length && state.search.hasMore && hasSearchTag("long") && !query
+      ? `<button type="button" class="search-load-more" data-load-more-search aria-disabled="${state.search.loading}">${state.search.loading ? "Loading…" : "Load more"}</button>`
+      : "";
+    const inputs = [items, footer, empty, getProjectedFavourites()];
+    if (inputs.every((input, index) => input === listInputs.get(els.trackSearchResults)?.[index])) return;
+    listInputs.set(els.trackSearchResults, inputs);
+    renderKeyedRows(els.trackSearchResults, items, "search", renderSearchResult, empty
+      ? `<div class="search-empty">${escapeHtml(empty)}</div>`
+      : '<div aria-hidden="true"><div class="search-skeleton"></div><div class="search-skeleton short"></div></div>', footer);
   }
 
   function resetSearchResults(message = "") {
@@ -1300,13 +1309,12 @@
       return;
     }
 
-    if (!state.connected || !state.relay.hostConnected) {
-      resetSearchResults("Connect to the host before searching.");
-      return;
-    }
+    if (!state.connected || !state.relay.hostConnected) return;
 
     if (!canSendSearchNow()) {
-      resetSearchResults("Slow down a bit. Search is rate-limited to protect the host.");
+      state.search.loading = false;
+      state.search.error = "Too many searches. Try again shortly.";
+      renderSearchPanel();
       return;
     }
 
@@ -1368,9 +1376,9 @@
       return;
     }
 
-    state.search.loading = true;
+    state.search.loading = state.connected && state.relay.hostConnected;
     renderSearchPanel();
-    state.search.debounceTimer = setTimeout(runTrackSearch, SEARCH_DEBOUNCE_MS);
+    if (state.search.loading) state.search.debounceTimer = setTimeout(runTrackSearch, SEARCH_DEBOUNCE_MS);
   }
 
   function applySearchSnapshot(message) {
@@ -1394,25 +1402,22 @@
     state.search.hasMore = Boolean(message?.hasMore ?? message?.payload?.hasMore);
     state.search.query = query;
     state.search.loading = false;
-    state.search.visible = true;
     state.search.error = "";
     renderSearchPanel();
   }
 
-  function renderItem(track, mode, index = 0, listLength = 0) {
+  function renderItem(track, mode, index, listLength, canMove, reorderPending) {
     const url = getTrackUrl(track);
     const title = getTrackTitle(track);
     const thumb = getThumb(track);
     const isQueue = mode === "queue";
     const itemPending = !!track.__optimisticPending;
-    const reorderPending = activeOptimisticOperations("reorder").length > 0;
-    const canMove = isQueue && canReorderQueue();
-    const draggable = !itemPending && !isQueue && (mode === "history" || mode === "most" || mode === "favs");
+    const draggable = !!url && !itemPending && !isQueue;
     const dragAttrs = draggable
-      ? `draggable="true" data-url="${encodeURIComponent(url)}" data-source-mode="${escapeHtml(mode)}" data-source-index="${index}"`
+      ? `draggable="true" tabindex="0" data-url="${encodeURIComponent(url)}" data-source-mode="${escapeHtml(mode)}" data-source-index="${index}"`
       : "";
     const queueAttrs = isQueue
-      ? `data-queue-index="${index}" data-reorderable="${canMove ? "true" : "false"}"`
+      ? `data-queue-index="${index}" data-queue-id="${escapeHtml(track.queueItemId || "")}" data-reorderable="${canMove}"`
       : "";
     const queueClass = isQueue
       ? ` queue-row${canMove ? " reorderable" : " reorder-disabled"}${reorderPending ? " reorder-pending" : ""}${itemPending ? " optimistic-pending" : ""}`
@@ -1427,10 +1432,10 @@
             : "Only admins can reorder the queue."
       : "";
     const thumbHtml = thumb
-      ? `<span class="thumb-frame"><img src="${escapeHtml(thumb)}" alt=""></span>`
+      ? `<span class="thumb-frame"><img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async"></span>`
       : `<span class="thumb-frame"><span class="thumb-fallback">♪</span></span>`;
-    const handleHtml = canMove
-      ? `<span class="queue-drag-handle" draggable="true" aria-grabbed="false" aria-label="Drag to reorder queued tracks" title="Drag to reorder queued tracks">&#9776;</span>`
+    const handleHtml = isQueue && isAdmin() && listLength > 1 && !itemPending
+      ? `<button class="queue-drag-handle" type="button" draggable="${canMove}" aria-disabled="${!canMove}" aria-label="Move track with the arrow keys or drag to reorder" title="Drag or use the arrow keys to reorder">&#9776;</button>`
       : "";
     return `
       <div class="queue-item${queueClass}" ${dragAttrs} ${queueAttrs} title="${escapeHtml(queueTitle)}" ${itemPending ? 'aria-busy="true"' : ""}>
@@ -1446,10 +1451,107 @@
       </div>`;
   }
 
+  function parseMarkup(html) {
+    const template = document.createElement("template");
+    template.innerHTML = html.trim();
+    return template.content;
+  }
+
+  function patchNode(current, fresh) {
+    if (current.nodeName !== fresh.nodeName) {
+      current.replaceWith(fresh);
+      return fresh;
+    }
+    if (current.nodeType !== Node.ELEMENT_NODE) {
+      if (current.nodeValue !== fresh.nodeValue) current.nodeValue = fresh.nodeValue;
+      return current;
+    }
+    if (current.tagName === "IMG" &&
+        (current.dataset.failedSource || current.getAttribute("src")) === fresh.getAttribute("src")) return current;
+    for (const attr of Array.from(current.attributes)) {
+      if (!fresh.hasAttribute(attr.name)) current.removeAttribute(attr.name);
+    }
+    for (const attr of fresh.attributes) {
+      if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
+    }
+    patchContent(current, fresh);
+    return current;
+  }
+
+  function patchContent(container, fresh) {
+    const children = Array.from(fresh.childNodes);
+    children.forEach((child, index) => {
+      const current = container.childNodes[index];
+      if (current) patchNode(current, child);
+      else container.append(child);
+    });
+    while (container.childNodes.length > children.length) container.lastChild.remove();
+  }
+
+  function renderContent(container, html) {
+    if (!container || renderedContent.get(container) === html) return;
+    renderedContent.set(container, html);
+    patchContent(container, parseMarkup(html));
+  }
+
+  function rowKey(item, mode) {
+    if (item.__optimisticId) return `pending:${item.__optimisticId}`;
+    if (mode === "queue" && item.queueItemId) return `queue:${item.queueItemId}`;
+    if (mode === "history" && item.eventId != null) return `event:${item.eventId}`;
+    return `${getFavouriteKey(item) || getTrackTitle(item)}|${item.startedAt || item.queuedAt || ""}`;
+  }
+
+  function renderKeyedRows(container, items, mode, rowHtml, emptyHtml, footer = "") {
+    const previous = renderedRows.get(container) || new Map();
+    const rows = new Map();
+    const occurrences = new Map();
+    function addRow(key, html, track) {
+      const existing = previous.get(key);
+      const node = existing?.html === html ? existing.node
+        : existing ? patchNode(existing.node, parseMarkup(html).firstElementChild)
+          : parseMarkup(html).firstElementChild;
+      rows.set(key, { node, html });
+      if (track) renderedTracks.set(node, track);
+    }
+    items.forEach((item, index) => {
+      const base = rowKey(item, mode);
+      const occurrence = (occurrences.get(base) || 0) + 1;
+      occurrences.set(base, occurrence);
+      addRow(`item:${base}:${occurrence}`, rowHtml(item, index), item);
+    });
+    if (!items.length && emptyHtml) addRow("empty", emptyHtml);
+    if (footer) addRow("footer", footer);
+
+    const focused = container.contains(document.activeElement) ? document.activeElement : null;
+    const oldOrder = [...previous.keys()];
+    const orderChanged = oldOrder.length !== rows.size || [...rows.keys()].some((key, index) => key !== oldOrder[index]);
+    const scrollTop = orderChanged ? container.scrollTop : 0;
+    const anchor = scrollTop > 0
+      ? Array.from(container.children).find((row) => row.offsetTop + row.offsetHeight > scrollTop) : null;
+    const anchorTop = anchor?.offsetTop;
+    for (const [key, entry] of previous) {
+      if (!rows.has(key)) entry.node.remove();
+    }
+    let cursor = container.firstElementChild;
+    for (const { node } of rows.values()) {
+      if (node !== cursor) container.insertBefore(node, cursor);
+      cursor = node.nextElementSibling;
+    }
+    if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
+    if (anchor?.isConnected && scrollTop > 0) container.scrollTop = scrollTop + anchor.offsetTop - anchorTop;
+    renderedRows.set(container, rows);
+  }
+
   function renderList(el, items, mode, emptyText) {
-    if (!el) return;
+    if (!el || (mode === "queue" && state.reorder.dragFromIndex !== null)) return;
+    const canMove = mode === "queue" && canReorderQueue();
+    const pending = mode === "queue" && !!activeOptimisticOperations("reorder").length;
+    const inputs = [items, canMove, pending, getProjectedFavourites(), isAdmin()];
+    if (inputs.every((input, index) => input === listInputs.get(el)?.[index])) return;
+    listInputs.set(el, inputs);
     const list = Array.isArray(items) ? items.slice(0, MAX_RENDERED_ITEMS) : [];
-    el.innerHTML = list.length ? list.map((item, index) => renderItem(item, mode, index, list.length)).join("") : `<div class="meta">${escapeHtml(emptyText)}</div>`;
+    renderKeyedRows(el, list, mode, (item, index) => renderItem(item, mode, index, list.length, canMove, pending),
+      `<div class="meta">${escapeHtml(emptyText)}</div>`);
   }
 
   function renderHistoryMostTabs() {
@@ -1479,51 +1581,52 @@
   }
 
   function renderAll(force = false) {
-    if (!force && !isPageForeground()) {
-      state.page.renderPending = true;
-      return;
-    }
-    state.page.renderPending = false;
+    if (!force && !isPageForeground()) return;
+    if (state.page.renderFrame !== null) return;
+    state.page.renderFrame = requestAnimationFrame(renderFrame);
+  }
+
+  function renderFrame() {
+    state.page.renderFrame = null;
+    if (!isPageForeground()) return;
     const playback = getProjectedPlayback();
     const favourites = getProjectedFavourites();
     renderConnection();
-    renderPlayer();
+    renderPlayer(playback);
     renderList(els.queue, playback.queue, "queue", "Empty");
-    renderList(els.history, playback.history, "history", "Empty");
-    renderList(els.mostPlayed, playback.mostPlayed, "most", "Empty");
+    if (state.view.historyMostTab === "history") renderList(els.history, playback.history, "history", "Empty");
+    else renderList(els.mostPlayed, playback.mostPlayed, "most", "Empty");
     renderList(els.favs, favourites.items, "favs", "No favourites yet");
     renderHistoryMostTabs();
     renderSearchPanel();
-    wireDynamicActions();
-    fitRenderedThumbs();
-    wireSourceIconFallbacks();
-  }
-
-  function clearResyncTimers() {
-    state.resyncTimers.forEach((timer) => clearTimeout(timer));
-    state.resyncTimers = [];
   }
 
   function requestPlaybackSnapshot(options = {}) {
-    if (!state.connected) return;
+    if (!state.connected || !state.relay.hostConnected) return;
     if (!options.force && !isPageForeground()) {
       state.page.needsFreshPlaybackState = true;
       return;
     }
-    sendCommand(
+    if (state.snapshotRequest) return state.snapshotRequest;
+    const connection = state.connectionSeq;
+    const request = sendCommand(
       "cmd.get_snapshot",
-      {},
+      { playbackOnly: true },
       { requestId: newPlayheadSnapshotRequestId(), toastAck: false, timeoutMs: 5000 }
     ).catch(() => {
-      if (!state.connected) return;
+      if (!state.connected || !state.relay.hostConnected || state.connectionSeq !== connection) return;
       try {
         sendRaw({ type: "snapshot", requestId: newPlayheadSnapshotRequestId() });
       } catch (_) {}
+    }).finally(() => {
+      if (state.snapshotRequest === request) state.snapshotRequest = null;
     });
+    state.snapshotRequest = request;
+    return request;
   }
 
   function requestFreshPlaybackState(options = {}) {
-    if (!state.connected) return;
+    if (!state.connected || !state.relay.hostConnected) return;
     if (!options.force && !isPageForeground()) {
       state.page.needsFreshPlaybackState = true;
       return;
@@ -1535,13 +1638,11 @@
   }
 
   function scheduleFreshPlaybackStateRequests() {
-    clearResyncTimers();
     if (!isPageForeground()) {
       state.page.needsFreshPlaybackState = true;
       return;
     }
-    requestPlaybackSnapshot();
-    state.resyncTimers = RESYNC_RETRY_DELAYS_MS.map((delay) => setTimeout(requestFreshPlaybackState, delay));
+    requestFreshPlaybackState();
   }
 
   function setPlaybackNowFromHost(now) {
@@ -1624,6 +1725,7 @@
         ? { ...state.playback.status, hostConnected: false, voiceConnected: !!p.status.voiceConnected }
         : p.status;
       if (statusHasHostConnected) state.relay.hostConnected = !!p.status.hostConnected;
+      if (!state.relay.hostConnected) state.relay.hostReady = false;
       updatedDomains.push("status");
     }
     if (hasNow && !snapshotLooksLikeHostGap) {
@@ -1634,14 +1736,19 @@
       rememberServerQueue(p.queue);
       updatedDomains.push("queue");
     }
-    if (Array.isArray(p.history)) {
+    const becameReady = snapshotHostConnected && hasNow && hasQueue && !state.relay.hostReady;
+    if (becameReady) state.relay.hostReady = true;
+    if (Array.isArray(p.history) && !state.playback.history.length) {
       state.playback.history = p.history;
       updatedDomains.push("history");
     }
-    if (Array.isArray(p.mostPlayed)) state.playback.mostPlayed = p.mostPlayed;
-    if (Array.isArray(p.most_played)) state.playback.mostPlayed = p.most_played;
+    const mostPlayed = p.mostPlayed || p.most_played;
+    if (Array.isArray(mostPlayed) && !state.playback.mostPlayed.length) state.playback.mostPlayed = mostPlayed;
     noteAuthoritativeUpdate(...updatedDomains);
     renderAll();
+    if (becameReady && state.search.visible && !state.search.items.length && !state.search.loading && hasSearchCriteria()) {
+      runTrackSearch();
+    }
   }
 
   function handleMessage(message) {
@@ -1651,7 +1758,7 @@
       state.relay.hostConnected = !!message.hostConnected;
       state.relay.connectedUsers = Number(message.connectedUsers || 0) || 0;
       renderAll();
-      scheduleFreshPlaybackStateRequests();
+      if (state.relay.hostConnected) scheduleFreshPlaybackStateRequests();
       return;
     }
 
@@ -1672,6 +1779,15 @@
         ? { ...state.playback.status, hostConnected: false, voiceConnected: !!nextStatus.voiceConnected }
         : nextStatus;
       if (statusHasHostConnected) state.relay.hostConnected = hostConnected;
+      if (wasHostConnected && !state.relay.hostConnected) {
+        state.relay.hostReady = false;
+        endQueueDrag();
+        if (state.search.debounceTimer) clearTimeout(state.search.debounceTimer);
+        state.search.loading = false;
+        state.search.activeRequestId = "";
+        clearOptimisticState({ preserveFavourites: true });
+        rejectPendingCommands("Host disconnected");
+      }
       noteAuthoritativeUpdate("status");
       renderAll();
       if (!wasHostConnected && state.relay.hostConnected) {
@@ -1722,16 +1838,26 @@
       return;
     }
 
-    if (type === "ack") {
+    if (type === "ack" || type === "command.completed" || type === "event.error") {
       const reqId = message.requestId;
       const pending = reqId ? state.pending.get(reqId) : null;
-      if (pending) {
-        clearTimeout(pending.timer);
-        state.pending.delete(reqId);
-        if (message.ok) pending.resolve(message);
-        else pending.reject(new Error(message.error || "Command failed"));
+      if (!pending) {
+        if (type === "event.error" && reqId) {
+          const op = activeOptimisticOperations().find((item) => item.requestId === reqId);
+          if (op) failOptimisticOperation(op, new Error(message.error || "Command failed"));
+        }
+        return;
       }
-      if (els.lastAck) {
+      clearTimeout(pending.timer);
+      if (message.ok && message.payload?.completionExpected && pending.onAccepted) {
+        pending.timer = setTimeout(pending.timeout, COMPLETION_TIMEOUT_MS);
+        pending.onAccepted();
+        return;
+      }
+      state.pending.delete(reqId);
+      if (message.ok) pending.resolve(message);
+      else pending.reject(new Error(message.error || "Command failed"));
+      if (els.lastAck && pending.onAccepted) {
         els.lastAck.textContent = message.ok ? "Last command OK" : `Error: ${message.error || "command failed"}`;
       }
       return;
@@ -1750,14 +1876,20 @@
   function sendCommand(type, payload = {}, options = {}) {
     const requestId = options.requestId || newRequestId();
     const message = { type, requestId, payload };
-    sendRaw(message);
-
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timeout = () => {
         state.pending.delete(requestId);
-        reject(new Error(`Command timeout: ${type}`));
-      }, options.timeoutMs || 15000);
-      state.pending.set(requestId, { resolve, reject, timer, type });
+        reject(new Error("Could not confirm the command. Showing the latest host state."));
+      };
+      const timer = setTimeout(timeout, options.timeoutMs || 15000);
+      state.pending.set(requestId, { resolve, reject, timer, timeout, onAccepted: options.onAccepted });
+      try {
+        sendRaw(message);
+      } catch (error) {
+        clearTimeout(timer);
+        state.pending.delete(requestId);
+        reject(error);
+      }
     }).then((ack) => {
       if (options.toastAck !== false && type !== "cmd.get_snapshot") toast("Command accepted.");
       return ack;
@@ -1791,7 +1923,6 @@
   }
 
   function connect() {
-    clearResyncTimers();
     if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
     closeCurrentSocket();
@@ -1828,7 +1959,6 @@
         state.reconnectAttempt = 0;
         state.reconnectTimer = null;
         sendRaw({ type: "hello", role: profile.role, clientName: profile.clientName, serverId: profile.serverId, protocol: PROTOCOL_VERSION });
-        requestPlaybackSnapshot();
         startHeartbeat();
         renderAll();
         toast("Connected to relay.");
@@ -1864,20 +1994,29 @@
   function markDisconnected(options = {}) {
     const preservePlayback = !!options.preservePlayback;
     state.connected = false;
+    state.connectionMessage = "Disconnected";
     state.relay.hostConnected = false;
+    state.relay.hostReady = false;
+    state.snapshotRequest = null;
     state.playback.status = preservePlayback
       ? { ...state.playback.status, hostConnected: false, voiceConnected: false }
       : { state: "offline", hostConnected: false, voiceConnected: false };
     stopHeartbeat();
+    endQueueDrag();
     clearOptimisticState({ preserveFavourites: true });
-    for (const [reqId, pending] of state.pending.entries()) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error("Disconnected"));
-      state.pending.delete(reqId);
-    }
+    rejectPendingCommands("Disconnected");
+    if (state.search.debounceTimer) clearTimeout(state.search.debounceTimer);
     state.search.loading = false;
     state.search.activeRequestId = "";
     renderAll();
+  }
+
+  function rejectPendingCommands(reason) {
+    for (const [reqId, pending] of state.pending.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+      state.pending.delete(reqId);
+    }
   }
 
   function scheduleReconnect() {
@@ -1892,7 +2031,6 @@
     if (manual) state.manualDisconnect = true;
     if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
-    clearResyncTimers();
     stopHeartbeat();
     closeCurrentSocket();
     if (manual) state.connectionSeq += 1;
@@ -1902,6 +2040,10 @@
   async function enqueueUrl(url, track = null) {
     const cleaned = String(url || "").trim();
     if (!cleaned) return;
+    if (!canUseHost()) {
+      toast("Connect to the host before adding a track.", false);
+      return;
+    }
     const knownTrack = track && typeof track === "object" ? { ...track } : null;
     const isUrl = /^https?:\/\//i.test(cleaned);
     const optimisticTrack = knownTrack
@@ -1915,7 +2057,11 @@
     const earlierPendingMatches = activeOptimisticOperations("enqueue")
       .filter((op) => expectedTrackKeys.length && op.expectedTrackKeys?.some((key) => expectedTrackKeys.includes(key))).length;
     const requestId = newRequestId();
-    if (els.q && els.q.value.trim() === cleaned) els.q.value = "";
+    let inputVersion;
+    if (!knownTrack && els.q?.value.trim() === cleaned) {
+      els.q.value = "";
+      inputVersion = ++state.queueInputVersion;
+    }
     await queueOptimisticCommand(
       "cmd.enqueue",
       {
@@ -1935,50 +2081,26 @@
         reconcileDomains: ["now", "queue"],
         baselineRevision: { ...state.optimistic.serverRevision },
         baselineStructure: playbackStructureSignature(),
+        ...(inputVersion !== undefined && { inputVersion, inputText: cleaned }),
       },
       { errorMessage: "Could not add that track." }
     );
   }
 
-  async function enqueueRandomSong() {
-    if (state.randomPending) return;
-    state.randomPending = true;
-    setControlsEnabled();
-    try {
-      const requestId = newRequestId();
-      await queueOptimisticCommand(
-        "cmd.enqueue_random",
-        {
-          requestedBy: state.profile.requestedBy || "web-user",
-          clientId: state.profile.clientName || state.profile.requestedBy || "web-client",
-        },
-        {
-          id: requestId,
-          requestId,
-          kind: "enqueue",
-          track: { title: "Random song" },
-          label: "Choosing a random song…",
-          expectedTrackKeys: [],
-          reconcileDomains: ["now", "queue"],
-          baselineRevision: { ...state.optimistic.serverRevision },
-          baselineStructure: playbackStructureSignature(),
-        },
-        { errorMessage: "Could not queue a random song." }
-      );
-    } finally {
-      state.randomPending = false;
-      setControlsEnabled();
+  function restoreQueueInput(op) {
+    if (els.q && !els.q.value && op.inputText && op.inputVersion === state.queueInputVersion) {
+      els.q.value = op.inputText;
     }
   }
 
-  async function enqueueRandomHour() {
+  async function enqueueRandom(hour = false) {
     if (state.randomPending) return;
-    state.randomPending = true;
+    state.randomPending = hour ? "hour" : "song";
     setControlsEnabled();
     try {
       const requestId = newRequestId();
-      await queueOptimisticCommand(
-        "cmd.enqueue_random_hour",
+      const ack = await queueOptimisticCommand(
+        hour ? "cmd.enqueue_random_hour" : "cmd.enqueue_random",
         {
           requestedBy: state.profile.requestedBy || "web-user",
           clientId: state.profile.clientName || state.profile.requestedBy || "web-client",
@@ -1987,15 +2109,19 @@
           id: requestId,
           requestId,
           kind: "enqueue",
-          track: { title: "Random hour" },
-          label: "Adding about one hour…",
+          track: { title: hour ? "Random hour" : "Random song" },
+          label: hour ? "Adding about one hour…" : "Choosing a random song…",
           expectedTrackKeys: [],
           reconcileDomains: ["now", "queue"],
           baselineRevision: { ...state.optimistic.serverRevision },
           baselineStructure: playbackStructureSignature(),
         },
-        { errorMessage: "Could not queue one hour of random songs." }
+        { errorMessage: "Could not queue random songs." }
       );
+      if (hour && ack?.payload?.targetReached === false) {
+        const { queuedCount, addedDuration } = ack.payload;
+        toast(`Added ${queuedCount} tracks (${fmtDur(addedDuration)}). The hour was only partially filled.`);
+      }
     } finally {
       state.randomPending = false;
       setControlsEnabled();
@@ -2023,8 +2149,6 @@
   }
 
   async function skipPlayback() {
-    const playback = getProjectedPlayback();
-    const next = playback.queue[0] || null;
     const requestId = newRequestId();
     await queueOptimisticCommand(
       "cmd.skip",
@@ -2033,11 +2157,7 @@
         id: requestId,
         requestId,
         kind: "skip",
-        previousNow: playback.now ? { ...playback.now } : null,
-        expectedNow: next ? { ...next } : null,
-        expectedNowKeys: getTrackIdentityKeys(next),
-        expectedQueue: playback.queue.slice(1).map((track) => ({ ...track })),
-        expectedQueueKeys: playback.queue.slice(1).map((track) => getTrackIdentityKeys(track)[0] || getTrackKey(track)),
+        dynamicQueue: true,
         lane: "playback-control",
         sequentialLane: true,
         reconcileDomains: ["status", "now", "queue", "history"],
@@ -2184,7 +2304,6 @@
       },
       {
         lane: "playback-control",
-        timeoutMs: SEEK_RESET_MS,
         errorMessage: "Seek failed.",
       }
     );
@@ -2249,54 +2368,65 @@
   }
 
   function wireDynamicActions() {
-    document.querySelectorAll(".favorite-toggle").forEach((node) => {
-      node.onclick = (event) => {
+    document.addEventListener("click", (event) => {
+      const button = event.target.closest?.(".favorite-toggle");
+      if (button) {
         event.preventDefault();
-        event.stopPropagation();
-        toggleFavouriteFromButton(node);
-      };
-      node.ondragstart = (event) => {
+        toggleFavouriteFromButton(button);
+      } else if (event.target.closest?.("[data-load-more-search]")) {
+        runTrackSearch(state.search.items.length);
+      }
+    });
+    document.addEventListener("dragstart", (event) => {
+      if (event.target.closest?.(".favorite-toggle")) {
         event.preventDefault();
-        event.stopPropagation();
-      };
+        return;
+      }
+      const row = event.target.closest?.(".queue-item[draggable='true'][data-url]");
+      if (!row || !event.dataTransfer) return;
+      const track = renderedTracks.get(row);
+      const url = getTrackUrl(track);
+      if (!canUseHost() || !url) {
+        event.preventDefault();
+        return;
+      }
+      event.dataTransfer.setData("text/plain", url);
+      event.dataTransfer.setData("application/json", JSON.stringify({ url, track }));
+      event.dataTransfer.effectAllowed = "copy";
     });
-
-    document.querySelectorAll(".queue-item[draggable='true'][data-url]").forEach((node) => {
-      const getNodeUrl = () => decodeURIComponent(node.getAttribute("data-url") || "");
-      const getNodeTrack = () => {
-        const mode = node.getAttribute("data-source-mode") || "";
-        const index = Number(node.getAttribute("data-source-index") || 0);
-        return getFavouriteTrack(mode, Number.isInteger(index) ? index : 0);
-      };
-
-      node.ondragstart = (event) => {
-        const url = getNodeUrl();
-        const track = getNodeTrack();
-        event.dataTransfer.setData("text/plain", url);
-        event.dataTransfer.setData("application/json", JSON.stringify({ url, track }));
-        event.dataTransfer.effectAllowed = "copy";
-      };
-
-      node.ondblclick = async () => {
-        const url = getNodeUrl();
-        if (url) await enqueueUrl(url, getNodeTrack());
-      };
-
-      node.onkeydown = async (event) => {
-        if (event.key === "Enter") {
-          const url = getNodeUrl();
-          if (url) await enqueueUrl(url, getNodeTrack());
-        }
-      };
+    function enqueueRenderedTrack(event) {
+      if (event.target.closest?.(event.type === "keydown" ? "button, a" : "button")) return;
+      const row = event.target.closest?.(".queue-item[draggable='true'][data-url]");
+      const track = row && renderedTracks.get(row);
+      const url = getTrackUrl(track);
+      if (url) enqueueUrl(url, track);
+    }
+    document.addEventListener("dblclick", enqueueRenderedTrack);
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") enqueueRenderedTrack(event);
     });
+    document.addEventListener("error", (event) => {
+      const img = event.target;
+      if (img.matches?.(".source-mark img")) img.hidden = true;
+      if (img.matches?.(".thumb-frame img") && !img.dataset.failedSource) {
+        img.dataset.failedSource = img.getAttribute("src");
+        img.src = getPlaceholderThumbnail();
+      }
+    }, true);
     wireQueueReorderActions();
   }
 
+  function getQueueRowIndex(node) {
+    const id = node.dataset.queueId;
+    return id ? getProjectedPlayback().queue.findIndex((track) => track.queueItemId === id)
+      : Number(node.dataset.queueIndex);
+  }
+
   function getQueueDragIndex(event) {
-    const raw = event.dataTransfer?.getData(QUEUE_REORDER_DRAG_MIME) || "";
-    if (!raw && state.reorder.dragFromIndex === null) return null;
-    const index = Number(raw || state.reorder.dragFromIndex);
-    return Number.isInteger(index) ? index : null;
+    if (!isQueueReorderDrag(event) || state.reorder.dragFromIndex === null) return null;
+    if (!state.reorder.dragItemId) return state.reorder.dragFromIndex;
+    const index = getProjectedPlayback().queue.findIndex((track) => track.queueItemId === state.reorder.dragItemId);
+    return index >= 0 ? index : null;
   }
 
   function isQueueReorderDrag(event) {
@@ -2310,8 +2440,8 @@
   }
 
   function getQueueDropIndex(node, event, fromIndex) {
-    const targetIndex = Number(node.getAttribute("data-queue-index"));
-    if (!Number.isInteger(targetIndex)) return fromIndex;
+    const targetIndex = getQueueRowIndex(node);
+    if (!Number.isInteger(targetIndex) || targetIndex < 0) return -1;
 
     const rect = node.getBoundingClientRect();
     const afterTarget = event.clientY > rect.top + (rect.height / 2);
@@ -2327,59 +2457,60 @@
     node.classList.add(afterTarget ? "drop-after" : "drop-before");
   }
 
+  function endQueueDrag() {
+    els.queue?.querySelector(".dragging")?.classList.remove("dragging");
+    state.reorder.dragFromIndex = null;
+    state.reorder.dragItemId = "";
+    clearQueueDropIndicators();
+    renderAll();
+  }
+
   function wireQueueReorderActions() {
-    document.querySelectorAll(".queue-row").forEach((node) => {
-      if (node.getAttribute("data-reorderable") !== "true") return;
-      const handle = node.querySelector(".queue-drag-handle[draggable='true']");
+    if (!els.queue) return;
+    els.queue.addEventListener("dragstart", (event) => {
+      const handle = event.target.closest?.(".queue-drag-handle");
       if (!handle) return;
-
-      handle.ondragstart = (event) => {
-        if (!canReorderQueue()) {
-          event.preventDefault();
-          return;
-        }
-        const index = Number(node.getAttribute("data-queue-index"));
-        if (!Number.isInteger(index)) {
-          event.preventDefault();
-          return;
-        }
-
-        state.reorder.dragFromIndex = index;
-        node.classList.add("dragging");
-        handle.setAttribute("aria-grabbed", "true");
-        event.dataTransfer.setData(QUEUE_REORDER_DRAG_MIME, String(index));
-        event.dataTransfer.effectAllowed = "move";
-      };
-
-      node.ondragover = (event) => {
-        const fromIndex = getQueueDragIndex(event);
-        if (!canReorderQueue() || fromIndex === null) return;
+      const row = handle.closest(".queue-row");
+      const index = getQueueRowIndex(row);
+      if (!canReorderQueue() || index < 0 || !event.dataTransfer) {
         event.preventDefault();
-        event.stopPropagation();
-        event.dataTransfer.dropEffect = "move";
-        showQueueDropIndicator(node, event);
-      };
-
-      node.ondragleave = () => {
-        node.classList.remove("drop-before", "drop-after");
-      };
-
-      node.ondrop = (event) => {
-        const fromIndex = getQueueDragIndex(event);
-        if (!canReorderQueue() || fromIndex === null) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const toIndex = getQueueDropIndex(node, event, fromIndex);
-        clearQueueDropIndicators();
-        reorderQueue(fromIndex, toIndex);
-      };
-
-      handle.ondragend = () => {
-        node.classList.remove("dragging");
-        handle.setAttribute("aria-grabbed", "false");
-        state.reorder.dragFromIndex = null;
-        clearQueueDropIndicators();
-      };
+        return;
+      }
+      state.reorder.dragFromIndex = index;
+      state.reorder.dragItemId = row.dataset.queueId;
+      row.classList.add("dragging");
+      event.dataTransfer.setData(QUEUE_REORDER_DRAG_MIME, String(index));
+      event.dataTransfer.effectAllowed = "move";
+    });
+    els.queue.addEventListener("dragover", (event) => {
+      const row = event.target.closest?.(".queue-row");
+      if (!row || !canReorderQueue() || getQueueDragIndex(event) === null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = "move";
+      showQueueDropIndicator(row, event);
+    });
+    els.queue.addEventListener("dragleave", (event) => {
+      const row = event.target.closest?.(".queue-row");
+      if (row && !row.contains(event.relatedTarget)) row.classList.remove("drop-before", "drop-after");
+    });
+    els.queue.addEventListener("drop", (event) => {
+      const row = event.target.closest?.(".queue-row");
+      const fromIndex = getQueueDragIndex(event);
+      if (!row || fromIndex === null || !canReorderQueue()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const toIndex = getQueueDropIndex(row, event, fromIndex);
+      endQueueDrag();
+      if (toIndex >= 0) reorderQueue(fromIndex, toIndex);
+    });
+    els.queue.addEventListener("dragend", endQueueDrag);
+    els.queue.addEventListener("keydown", (event) => {
+      const handle = event.target.closest?.(".queue-drag-handle");
+      if (!handle || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+      const index = getQueueRowIndex(handle.closest(".queue-row"));
+      event.preventDefault();
+      reorderQueue(index, index + (event.key === "ArrowUp" ? -1 : 1));
     });
   }
 
@@ -2462,8 +2593,10 @@
   }
 
   async function loadFavourites() {
+    const version = state.favourites.writeVersion;
     try {
       const data = await getLocalJson("/api/favourites");
+      if (version !== state.favourites.writeVersion || activeOptimisticOperations("favourite").length) return;
       setFavourites(data.items, data.identityKeys);
       renderAll(true);
     } catch (err) {
@@ -2487,7 +2620,7 @@
       ...relatedKeys,
       ...(overlapping?.identityKeys || []),
     ]));
-    const lane = overlapping?.lane || `favourite:${affectedKeys[0]}`;
+    state.favourites.writeVersion += 1;
     cancelUnsentOptimisticOperations((op) => (
       op.kind === "favourite" && op.identityKeys?.some((key) => affectedKeys.includes(key))
     ));
@@ -2500,10 +2633,8 @@
       track,
       favourited: !!favourited,
       identityKeys: affectedKeys,
-      lane,
     });
-    const previous = state.favourites.lanes.get(lane) || Promise.resolve();
-    const run = previous.catch(() => {}).then(async () => {
+    const run = state.favourites.writeQueue.then(async () => {
       if (op.cancelled || !state.optimistic.operations.includes(op)) return;
       op.sent = true;
       try {
@@ -2511,6 +2642,7 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ track, favourited: op.favourited }),
+          signal: AbortSignal.timeout(15000),
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.ok === false) {
@@ -2523,29 +2655,12 @@
         toast(err.message || "Could not update favourites.", false);
       }
     });
-    state.favourites.lanes.set(lane, run);
-    run.finally(() => {
-      if (state.favourites.lanes.get(lane) === run) state.favourites.lanes.delete(lane);
-    });
+    state.favourites.writeQueue = run.catch(() => {});
     await run;
   }
 
-  function getFavouriteTrack(mode, index) {
-    const playback = getProjectedPlayback();
-    const favourites = getProjectedFavourites();
-    if (mode === "now") return playback.now;
-    if (mode === "search") return state.search.items[index];
-    if (mode === "queue") return playback.queue[index];
-    if (mode === "history") return playback.history[index];
-    if (mode === "most") return playback.mostPlayed[index];
-    if (mode === "favs") return favourites.items[index];
-    return null;
-  }
-
   async function toggleFavouriteFromButton(button) {
-    const mode = button.getAttribute("data-favourite-mode") || "";
-    const index = Number(button.getAttribute("data-favourite-index") || 0);
-    const track = getFavouriteTrack(mode, Number.isInteger(index) ? index : 0);
+    const track = button.dataset.favouriteMode === "now" ? renderedNow : renderedTracks.get(button.closest(".queue-item"));
     if (!track) return;
     await updateFavourite(track, !isFavourited(track));
   }
@@ -2684,8 +2799,9 @@
   function wireStaticActions() {
     if (els.btnDisconnect) els.btnDisconnect.onclick = () => disconnect(true);
     els.btnAdd.onclick = () => enqueueUrl(els.q.value);
-    if (els.btnRandom) els.btnRandom.onclick = enqueueRandomSong;
-    if (els.btnRandomHour) els.btnRandomHour.onclick = enqueueRandomHour;
+    if (els.btnRandom) els.btnRandom.onclick = () => enqueueRandom();
+    if (els.btnRandomHour) els.btnRandomHour.onclick = () => enqueueRandom(true);
+    els.q.addEventListener("input", () => { state.queueInputVersion += 1; });
     els.q.addEventListener("keydown", (event) => {
       if (event.key === "Enter") enqueueUrl(els.q.value);
     });
@@ -2703,7 +2819,6 @@
         if (event.key === "Escape") {
           state.search.visible = false;
           renderSearchPanel();
-          els.trackSearchInput.blur();
         } else if (event.key === "Backspace" && !els.trackSearchInput.value && state.search.tags.length) {
           event.preventDefault();
           removeSearchTag(state.search.tags[state.search.tags.length - 1]);
@@ -2721,13 +2836,11 @@
     if (els.trackSearchClear) {
       els.trackSearchClear.onclick = () => {
         if (state.search.debounceTimer) clearTimeout(state.search.debounceTimer);
-        if (els.trackSearchInput) {
-          els.trackSearchInput.value = "";
-          els.trackSearchInput.focus();
-        }
+        els.trackSearchInput.value = "";
         state.search.tags = [];
         state.search.visible = true;
         resetSearchResults("");
+        els.trackSearchInput.focus();
       };
     }
 
@@ -2761,6 +2874,7 @@
       els.tabMostPlayed.onclick = () => {
         state.view.historyMostTab = "most";
         renderHistoryMostTabs();
+        renderAll();
       };
     }
 
@@ -2768,6 +2882,7 @@
       els.tabHistory.onclick = () => {
         state.view.historyMostTab = "history";
         renderHistoryMostTabs();
+        renderAll();
       };
     }
   }
@@ -2796,15 +2911,14 @@
 
     if (!visible) {
       stopForegroundTimers();
-      clearResyncTimers();
-      state.page.needsFreshPlaybackState = true;
       return;
     }
 
     startForegroundTimers();
     playhead.lastTickMs = monotonicNowMs();
     renderAll(true);
-    requestFreshPlaybackState({ force: true });
+    if (state.page.needsFreshPlaybackState) requestFreshPlaybackState({ force: true });
+    else requestPlaybackSnapshot({ force: true });
     checkFrontendUpdate(false, { force: true });
   }
 
@@ -2825,18 +2939,18 @@
 
   async function boot() {
     wireStaticActions();
+    wireDynamicActions();
     wireDropTarget();
     wirePlayheadSeek();
-    window.addEventListener("resize", () => fitRenderedThumbs());
     document.addEventListener("visibilitychange", handleVisibilityChange);
     startForegroundTimers();
+    loadFavourites();
 
     let cfg = { relayUrl: "", token: "", role: "user", requestedBy: "web-user", clientName: "web-client", serverId: "main", autoConnect: false };
     try { cfg = await loadServerConfig(); }
     catch (err) { console.warn(err); }
 
     state.profile = cfg;
-    await loadFavourites();
     renderAll(true);
     checkFrontendUpdate(false);
 

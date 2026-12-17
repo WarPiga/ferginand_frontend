@@ -45,16 +45,16 @@
         playback.now = { ...playback.now, position, positionSeconds: position, positionMs: position * 1000 };
       }
     } else if (op.kind === "skip") {
-      const previous = op.previousNow || playback.now;
-      const hasExpectedNow = Object.prototype.hasOwnProperty.call(op, "expectedNow");
-      const next = hasExpectedNow ? op.expectedNow : (playback.queue.shift() || null);
-      if (Array.isArray(op.expectedQueue)) playback.queue = op.expectedQueue.map((item) => ({ ...item }));
+      const previous = op.dynamicQueue ? playback.now : (op.previousNow || playback.now);
+      const hasExpectedNow = !op.dynamicQueue && Object.prototype.hasOwnProperty.call(op, "expectedNow");
+      const next = hasExpectedNow ? op.expectedNow : (playback.queue[0] || null);
+      playback.queue = !op.dynamicQueue && Array.isArray(op.expectedQueue) ? op.expectedQueue : playback.queue.slice(1);
       if (previous) {
         const previousKey = String(previous.id || previous.itemId || previous.url || previous.title || "");
         const alreadyPresent = playback.history.some((item) => (
           String(item.id || item.itemId || item.url || item.title || "") === previousKey
         ));
-        if (!alreadyPresent) playback.history.unshift({ ...previous, __optimisticPending: true, __optimisticId: op.id });
+        if (!alreadyPresent) playback.history = [{ ...previous, __optimisticPending: true, __optimisticId: op.id }, ...playback.history];
       }
       playback.now = next ? {
         ...next,
@@ -71,19 +71,19 @@
         const alreadyPresent = playback.history.some((item) => (
           String(item.id || item.itemId || item.url || item.title || "") === previousKey
         ));
-        if (!alreadyPresent) playback.history.unshift({ ...previous, __optimisticPending: true, __optimisticId: op.id });
+        if (!alreadyPresent) playback.history = [{ ...previous, __optimisticPending: true, __optimisticId: op.id }, ...playback.history];
       }
       playback.now = null;
       playback.queue = [];
       playback.status = { ...playback.status, state: "idle" };
     } else if (op.kind === "enqueue") {
-      playback.queue.push({
+      playback.queue = [...playback.queue, {
         ...(op.track || {}),
         title: op.track?.title || op.label || "Adding track…",
         __optimisticPending: true,
         __optimisticId: op.id,
         __optimisticLabel: op.label || "Adding…",
-      });
+      }];
     } else if (op.kind === "reorder") {
       playback.queue = moveQueueItem(playback.queue, Number(op.fromIndex), Number(op.toIndex));
     }
@@ -91,7 +91,11 @@
   }
 
   function projectPlayback(serverPlayback, operations) {
-    const projected = clonePlayback(serverPlayback);
+    const source = serverPlayback || {};
+    const projected = {
+      status: source.status || {}, now: source.now || null, queue: source.queue || [],
+      history: source.history || [], mostPlayed: source.mostPlayed || [],
+    };
     return (operations || []).reduce((view, op) => applyPlaybackOperation(view, op), projected);
   }
 
@@ -107,7 +111,7 @@
   }
 
   function queueKeys(playback, identify) {
-    return (playback?.queue || []).map((track) => keysFor(track, identify)[0] || "");
+    return (playback?.queue || []).map((track) => track.queueItemId || keysFor(track, identify)[0] || "");
   }
 
   function operationMatches(operation, serverPlayback, identify) {
@@ -127,6 +131,9 @@
       return Number.isFinite(raw) && Math.abs(raw - Number(op.position || 0)) <= 3;
     }
     if (op.kind === "skip") {
+      if (op.expectedNowQueueItemId && server.now?.queueItemId) {
+        return op.expectedNowQueueItemId === server.now.queueItemId;
+      }
       const actual = keysFor(server.now, identify);
       const nowMatches = !op.expectedNowKeys?.length ? !server.now : keysOverlap(op.expectedNowKeys, actual);
       if (!nowMatches) return false;

@@ -39,6 +39,24 @@ test("rapid seek uses the latest projected target", () => {
   assert.equal(view.now.positionMs, 72000);
 });
 
+test("a remaining skip is replayed over authoritative playback after an earlier failure", () => {
+  const server = playback();
+  const skip = { id: "second", kind: "skip", dynamicQueue: true, expectedNow: server.queue[1] };
+  const view = optimistic.projectPlayback(server, [skip]);
+  assert.equal(view.now.id, "b");
+  assert.deepEqual(view.queue.map((track) => track.id), ["c", "d"]);
+  assert.strictEqual(view.mostPlayed, server.mostPlayed);
+});
+
+test("skip confirmation distinguishes two occurrences of the same track", () => {
+  const server = playback();
+  const first = { ...server.now, queueItemId: "first" };
+  const second = { ...server.now, queueItemId: "second" };
+  const skip = { kind: "skip", expectedNowKeys: [server.now.id], expectedNowQueueItemId: "second" };
+  assert.equal(optimistic.operationMatches(skip, { ...server, now: first }, identify), false);
+  assert.equal(optimistic.operationMatches(skip, { ...server, now: second }, identify), true);
+});
+
 test("consecutive skips advance the queue and optimistic history in order", () => {
   const view = optimistic.projectPlayback(playback(), [
     { id: "s1", kind: "skip" },

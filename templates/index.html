@@ -28,18 +28,19 @@
         <input
           id="trackSearchInput"
           class="track-search-input"
-          type="search"
+          type="text"
+          inputmode="search"
+          aria-label="Search saved tracks"
           placeholder="Search saved tracks or use long: …"
           autocomplete="off"
           spellcheck="false"
-          disabled
         />
         <button id="trackSearchClear" class="search-clear" title="Clear search" aria-label="Clear search" hidden>×</button>
       </div>
       <div id="trackSearchPanel" class="search-panel" hidden>
         <div class="search-panel-head">
           <strong>Search results</strong>
-          <span id="trackSearchStatus" class="meta">Type at least 2 characters</span>
+          <span id="trackSearchStatus" class="meta" role="status">Type at least 2 characters</span>
         </div>
         <div id="trackSearchResults" class="search-results"></div>
       </div>
@@ -64,10 +65,19 @@
         <span class="meta">Drop history/most-played item here</span>
       </div>
       <div class="queue-add">
-        <input id="q" class="player-input" type="text" placeholder="Paste YouTube / SoundCloud URL…" />
-        <button id="btnAdd" class="primary">Add</button>
-        <button id="btnRandom" title="Queue a random song, excluding the latest 50 plays and long tracks">Random</button>
-        <button id="btnRandomHour" title="Queue at least one hour of random songs, excluding the latest 50 plays and long tracks">Random 1h</button>
+        <div class="queue-url">
+          <input id="q" class="player-input" type="text" inputmode="url" aria-label="YouTube or SoundCloud URL" placeholder="YouTube or SoundCloud" disabled />
+          <button id="btnAdd" type="button" class="primary" disabled>Add</button>
+        </div>
+        <div class="queue-random">
+          <button id="btnRandom" class="icon-btn" type="button" aria-label="Queue a random song" title="Random song · excludes the latest 50 plays and long tracks" disabled>
+            <span class="shuffle-icon" aria-hidden="true">🔀&#xfe0e;</span>
+          </button>
+          <button id="btnRandomHour" class="icon-btn random-hour" type="button" aria-label="Queue one hour of random songs" title="Random 1h · excludes the latest 50 plays and long tracks" disabled>
+            <span class="shuffle-icon" aria-hidden="true">🔀&#xfe0e;</span>
+            <span class="hour-icon" aria-hidden="true">◷</span>
+          </button>
+        </div>
       </div>
       <div id="queue" class="list"></div>
     </section>
